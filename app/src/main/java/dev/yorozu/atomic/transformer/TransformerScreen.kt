@@ -65,6 +65,7 @@ fun TransformerScreen() {
     var blocked by remember { mutableStateOf<String?>(null) }
     var blockedCount by remember { mutableIntStateOf(0) }
     val captured = remember { mutableStateListOf<Captured>() }
+    val profiles = remember { mutableStateListOf<PageProfile>() }
     var webView by remember { mutableStateOf<WebView?>(null) }
     var sniffer by remember { mutableStateOf<NetworkSniffer?>(null) }
 
@@ -77,10 +78,22 @@ fun TransformerScreen() {
         }
     }
 
+    LaunchedEffect(sniffer) {
+        sniffer?.profiles?.collect { p ->
+            val i = profiles.indexOfFirst { it.url == p.url }
+            if (i >= 0) {
+                val old = profiles[i]
+                // conserva el perfil más completo (el lector puede cargar con scroll)
+                if (p.readerImages + p.chapterLinks >= old.readerImages + old.chapterLinks) profiles[i] = p
+            } else profiles += p
+        }
+    }
+
     fun go() {
         var url = input.trim()
         if (!url.startsWith("http")) url = "https://$url"
         captured.clear()
+        profiles.clear()
         siteHost = Domains.host(url)
         sniffer?.siteHost = siteHost
         sniffer?.allowedSites?.clear()
@@ -204,7 +217,7 @@ fun TransformerScreen() {
         }
 
         Button(
-            onClick = { report = SiteAnalyzer.analyze(siteHost, captured.toList()) },
+            onClick = { report = SiteAnalyzer.analyze(siteHost, captured.toList(), profiles.toList()) },
             enabled = captured.isNotEmpty(), shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
         ) { Text("Analizar sitio") }
@@ -227,13 +240,21 @@ fun TransformerScreen() {
                 LazyColumn {
                     item { Text("Endpoints del sitio: ${r.endpoints.size}", fontWeight = FontWeight.SemiBold) }
                     items(r.endpoints) { e ->
-                        Text("${e.action?.name ?: "?"} · ${e.method}", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                        Text("${e.actions.joinToString(" + ") { it.name }.ifEmpty { "?" }} · ${e.method}", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
                         Text(e.template, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
-                    if (r.endpoints.isEmpty() && r.pages.isNotEmpty()) {
-                        item { Text("Páginas HTML: ${r.pages.size}", fontWeight = FontWeight.SemiBold) }
+                    if (r.pages.isNotEmpty()) {
+                        item { Text("Páginas del sitio: ${r.pages.size}", fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 6.dp)) }
                         items(r.pages) { e ->
-                            Text("${e.action?.name ?: "?"} · ${e.template}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            Text("${e.actions.joinToString(" + ") { it.name }.ifEmpty { "?" }} · GET", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary)
+                            Text(e.template, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            e.note?.let { Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                            e.selectors.forEach { (k, v) ->
+                                Text("  $k: $v", fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
                     item { Text("Video: ${r.videoSources.size} · Servidores/iframes: ${r.iframes.size}", fontWeight = FontWeight.SemiBold,

@@ -35,3 +35,21 @@ object Classifier {
         }
     }
 }
+
+/** Perfil de estructura de una página, calculado en el DOM (no por la URL). */
+data class PageProfile(
+    val url: String,
+    val title: String,
+    val readerImages: Int,          // imágenes grandes agrupadas en un contenedor (lector)
+    val readerSelector: String?,
+    val readerSample: List<String>,
+    val sequential: Boolean,        // nombres 001, 002, 003...
+    val tallRatio: Double,          // alto/ancho promedio (>2.5 suele ser manhwa en cascada)
+    val chapterLinks: Int,
+    val chapterSelector: String?,
+    val videos: Int,
+    val iframes: Int,
+    val textLength: Int,
+    val textSelector: String?,
+    val readerModes: Boolean        // botones de modo paginado / cascada detectados
+)

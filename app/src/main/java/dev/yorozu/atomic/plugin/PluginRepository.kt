@@ -28,8 +28,20 @@ object PluginRepository {
         val actions = LinkedHashMap<PluginManifest.Action, Endpoint>()
         // APIs primero; páginas HTML rellenan lo que falte
         (report.endpoints + report.pages).forEach { e ->
-            val a = e.action ?: return@forEach
-            if (a !in actions) actions[a] = Endpoint(e.method, e.template)
+            e.actions.forEach { a ->
+                if (a !in actions) {
+                    val sel = e.selectors.filterKeys { k ->
+                        when (a) {
+                            PluginManifest.Action.PAGES -> k.startsWith("pages") || k == "text"
+                            PluginManifest.Action.CHAPTERS -> k == "chapters"
+                            PluginManifest.Action.DETAILS -> k == "title" || k == "cover"
+                            PluginManifest.Action.VIDEO_SOURCES -> k == "video"
+                            else -> false
+                        }
+                    }
+                    actions[a] = Endpoint(e.method, e.template, selectors = sel)
+                }
+            }
         }
         report.videoSources.firstOrNull()?.let {
             actions.putIfAbsent(PluginManifest.Action.VIDEO_SOURCES, Endpoint("GET", it))

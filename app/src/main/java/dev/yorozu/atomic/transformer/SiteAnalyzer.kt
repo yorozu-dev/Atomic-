@@ -8,13 +8,17 @@ enum class SiteType(val label: String) {
 }
 
 data class DetectedEndpoint(
-    val action: Action?,
+    val actions: Set<Action>,
     val method: String,
     val template: String,     // URL normalizada: ids -> {id}, búsqueda -> {query}
     val sample: String,       // URL real capturada
     val isJson: Boolean,
-    val bodyPreview: String?
-)
+    val bodyPreview: String?,
+    val selectors: Map<String, String> = emptyMap(),
+    val note: String? = null
+) {
+    val action: Action? get() = actions.firstOrNull()
+}
 
 data class AnalysisReport(
     val host: String,
@@ -25,7 +29,8 @@ data class AnalysisReport(
     val pages: List<DetectedEndpoint>,   // documentos HTML del sitio (modo scraping)
     val videoSources: List<String>,
     val iframes: List<String>,
-    val missing: List<String>
+    val missing: List<String>,
+    val inlineReader: Boolean = false
 ) {
     val installable: Boolean get() = type != SiteType.UNKNOWN && (endpoints.isNotEmpty() || pages.isNotEmpty())
 }
@@ -63,7 +68,7 @@ object SiteAnalyzer {
             .replace(Regex("""/[0-9a-f]{16,}(?=/|\?|$)""", RegexOption.IGNORE_CASE), "/{id}")
     }
 
-    fun analyze(host: String, items: List<Captured>): AnalysisReport {
+    fun analyze(host: String, items: List<Captured>, profiles: List<PageProfile> = emptyList()): AnalysisReport {
         val clean = items.filter { !Domains.isAd(it.url) }
         val firstParty = clean.filter { Domains.sameSite(it.url, host) }
         val counts = clean.groupingBy { it.kind }.eachCount()
@@ -73,15 +78,21 @@ object SiteAnalyzer {
             .filter { it.kind == Kind.API_JSON && !staticExt.containsMatchIn(it.url) }
             .sortedByDescending { it.bodyPreview != null }
             .distinctBy { it.method + template(it.url) }
-            .map { DetectedEndpoint(detectAction(it.url), it.method, template(it.url), it.url,
+            .map { DetectedEndpoint(setOfNotNull(detectAction(it.url)), it.method, template(it.url), it.url,
                 it.contentType?.contains("json") == true || it.bodyPreview != null, it.bodyPreview) }
             .take(40)
 
-        val pages = firstParty
-            .filter { it.kind == Kind.DOCUMENT }
-            .distinctBy { template(it.url) }
-            .map { DetectedEndpoint(detectAction(it.url), "GET", template(it.url), it.url, false, null) }
+        // Páginas HTML: se clasifican por su CONTENIDO (perfil del DOM), no solo por la URL
+        val siteProfiles = profiles.filter { Domains.sameSite(it.url, host) }
+            .groupBy { template(it.url) }
+            .mapValues { (_, list) -> list.maxBy { it.readerImages + it.chapterLinks + it.textLength / 1000 } }
+        val docUrls = firstParty.filter { it.kind == Kind.DOCUMENT }.map { it.url } + siteProfiles.values.map { it.url }
+        val pages = docUrls
+            .distinctBy { template(it) }
+            .map { url -> classifyPage(url, siteProfiles[template(url)]) }
             .take(20)
+        val readerProfiles = siteProfiles.values.filter { it.readerImages >= 3 }
+        val avgTall = readerProfiles.map { it.tallRatio }.average().takeIf { !it.isNaN() } ?: 0.0
 
         // Video e iframes sí pueden ser de servidores externos (no anuncios)
         val videos = clean.filter { it.kind == Kind.VIDEO_STREAM || it.kind == Kind.VIDEO_FILE }.map { it.url }.distinct()
@@ -95,6 +106,9 @@ object SiteAnalyzer {
             hasVideo && movieWords.any { it in urls } -> SiteType.MOVIE
             hasVideo -> SiteType.ANIME
             manhwaWords.any { it in urls } -> SiteType.MANHWA
+            readerProfiles.isNotEmpty() && avgTall > 2.5 -> SiteType.MANHWA
+            readerProfiles.isNotEmpty() -> SiteType.MANGA
+            siteProfiles.values.any { it.textLength >= 3000 } -> SiteType.NOVEL
             novelWords.any { it in urls } -> SiteType.NOVEL
             images >= 15 -> SiteType.MANGA
             animeWords.any { it in urls } -> SiteType.ANIME
@@ -102,7 +116,8 @@ object SiteAnalyzer {
             else -> SiteType.UNKNOWN
         }
 
-        val found = (endpoints + pages).mapNotNull { it.action }.toSet()
+        val found = (endpoints + pages).flatMap { it.actions }.toSet()
+        val inlineReader = pages.any { Action.PAGES in it.actions && Action.DETAILS in it.actions }
         val missing = buildList {
             if (endpoints.isEmpty()) add("No se vio API JSON del sitio: el plugin usará scraping HTML")
             if (Action.SEARCH !in found) add("Falta búsqueda: usa el buscador del sitio")
@@ -112,8 +127,8 @@ object SiteAnalyzer {
                     if (videos.isEmpty()) add("Aún no se capturó el stream: abre un episodio y dale play")
                 }
                 SiteType.MANGA, SiteType.MANHWA, SiteType.NOVEL -> {
-                    if (Action.CHAPTERS !in found) add("Falta lista de capítulos: abre un título")
-                    if (type != SiteType.NOVEL && images < 5) add("Abre un capítulo para detectar las páginas")
+                    if (Action.CHAPTERS !in found && !inlineReader) add("Falta lista de capítulos: abre un título")
+                    if (Action.PAGES !in found && type != SiteType.NOVEL && images < 5) add("Abre un capítulo para detectar las páginas")
                 }
                 SiteType.UNKNOWN -> add("No se pudo identificar el tipo: navega más")
             }
@@ -127,6 +142,53 @@ object SiteAnalyzer {
         score -= missing.size * 4
 
         return AnalysisReport(host, type, score.coerceIn(0, 100), counts, endpoints, pages,
-            videos.take(20), iframes.take(20), missing)
+            videos.take(20), iframes.take(20), missing, inlineReader)
+    }
+
+    /** Roles de una página según lo que contiene. Una página puede ser info + lector a la vez. */
+    fun classifyPage(url: String, p: PageProfile?): DetectedEndpoint {
+        val actions = linkedSetOf<Action>()
+        val selectors = linkedMapOf<String, String>()
+        var note: String? = null
+        val byUrl = detectAction(url)
+        if (p == null) {
+            return DetectedEndpoint(setOfNotNull(byUrl), "GET", template(url), url, false, null)
+        }
+        val hasReader = p.readerImages >= 3
+        val hasChapters = p.chapterLinks >= 2
+        val hasText = p.textLength >= 3000
+        val hasVideo = p.videos > 0 || p.iframes > 0
+
+        if (byUrl == Action.DETAILS || (hasChapters && hasReader) || (hasReader && p.title.isNotBlank() && byUrl != Action.PAGES)) {
+            actions += Action.DETAILS
+            selectors["title"] = "h1"
+            selectors["cover"] = "meta[property=og:image]@content"
+        }
+        if (hasChapters) {
+            actions += Action.CHAPTERS
+            p.chapterSelector?.let { selectors["chapters"] = it }
+        }
+        if (hasReader) {
+            actions += Action.PAGES
+            p.readerSelector?.let { selectors["pages"] = it }
+            selectors["pages.attr"] = "src|data-src|data-lazy-src|data-original"
+            if (!hasChapters) {
+                // capítulo único (oneshot) mostrado en la misma página de info
+                actions += Action.CHAPTERS
+                selectors["chapters"] = "@self"
+                note = "Lector incrustado: la página de info contiene el capítulo" +
+                    (if (p.readerModes) " (modos paginado y cascada)" else "")
+            }
+        }
+        if (hasText && !hasReader) {
+            actions += Action.PAGES
+            p.textSelector?.let { selectors["text"] = it }
+        }
+        if (hasVideo) {
+            actions += Action.VIDEO_SOURCES
+            selectors["video"] = "video source[src], video[src], iframe[src]"
+        }
+        if (actions.isEmpty() && byUrl != null) actions += byUrl
+        return DetectedEndpoint(actions, "GET", template(url), url, false, null, selectors, note)
     }
 }

@@ -24,6 +24,8 @@ import org.json.JSONObject
 class NetworkSniffer(private val webView: WebView) {
     private val _events = MutableSharedFlow<Captured>(extraBufferCapacity = 1024)
     val events: SharedFlow<Captured> = _events
+    private val _profiles = MutableSharedFlow<PageProfile>(extraBufferCapacity = 64)
+    val profiles: SharedFlow<PageProfile> = _profiles
 
     var onPageStarted: ((String) -> Unit)? = null
     /** Se llama cuando se bloquea una redirección a otro sitio o un popup. */
@@ -118,6 +120,10 @@ class NetworkSniffer(private val webView: WebView) {
             WebViewCompat.addWebMessageListener(webView, "atomicSniffer", setOf("*")) { _, msg, _, isMain, _ ->
                 val data = msg.data ?: return@addWebMessageListener
                 val j = runCatching { JSONObject(data) }.getOrNull() ?: return@addWebMessageListener
+                if (j.optString("src") == "profile") {
+                    parseProfile(j)?.let { _profiles.tryEmit(it) }
+                    return@addWebMessageListener
+                }
                 val url = j.optString("url")
                 if (url.isEmpty()) return@addWebMessageListener
                 val ct = j.optString("ct").ifEmpty { null }
@@ -137,6 +143,26 @@ class NetworkSniffer(private val webView: WebView) {
             WebViewCompat.addDocumentStartJavaScript(webView, HOOK_JS, setOf("*"))
         }
     }
+
+    private fun parseProfile(j: JSONObject): PageProfile? = runCatching {
+        val sample = j.optJSONArray("sample")
+        PageProfile(
+            url = j.getString("url"),
+            title = j.optString("title"),
+            readerImages = j.optInt("readerImages"),
+            readerSelector = j.optString("readerSelector").ifEmpty { null },
+            readerSample = (0 until (sample?.length() ?: 0)).map { sample!!.getString(it) },
+            sequential = j.optBoolean("sequential"),
+            tallRatio = j.optDouble("tallRatio", 0.0),
+            chapterLinks = j.optInt("chapterLinks"),
+            chapterSelector = j.optString("chapterSelector").ifEmpty { null },
+            videos = j.optInt("videos"),
+            iframes = j.optInt("iframes"),
+            textLength = j.optInt("textLength"),
+            textSelector = j.optString("textSelector").ifEmpty { null },
+            readerModes = j.optBoolean("readerModes")
+        )
+    }.getOrNull()
 
     /** Retrocede saltando entradas del historial de otros sitios. Devuelve false si no hay a dónde ir. */
     fun goBackSafely(): Boolean {
@@ -212,6 +238,86 @@ class NetworkSniffer(private val webView: WebView) {
     })).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'data-src'] });
   };
   if (document.documentElement) start(); else document.addEventListener('DOMContentLoaded', start);
+
+  // ---- Perfil de la página (solo frame principal): qué ES la página por su contenido ----
+  if (window.top !== window) return;
+  const sel = el => {
+    const parts = [];
+    let e = el, depth = 0;
+    while (e && e.nodeType === 1 && depth < 4) {
+      if (e.id && !/\d{3,}/.test(e.id)) { parts.unshift('#' + CSS.escape(e.id)); break; }
+      let p = e.tagName.toLowerCase();
+      const cls = Array.from(e.classList).filter(c => !/\d{3,}|active|show|open/.test(c)).slice(0, 2);
+      if (cls.length) p += '.' + cls.map(c => CSS.escape(c)).join('.');
+      parts.unshift(p);
+      e = e.parentElement; depth++;
+    }
+    return parts.join(' > ');
+  };
+  const imgSrc = i => i.currentSrc || i.src || i.getAttribute('data-src') || i.getAttribute('data-lazy-src') || i.getAttribute('data-original') || '';
+  const chapterRe = /chapter|cap[ií]tulo|\bcap\.?\s*\d|\bch\.?\s*\d|episod|\bep\.?\s*\d/i;
+  const profile = () => {
+    try {
+      const imgs = Array.from(document.images).filter(i => {
+        const r = i.getBoundingClientRect();
+        const w = i.naturalWidth || r.width, h = i.naturalHeight || r.height;
+        const src = imgSrc(i);
+        return src && !src.startsWith('data:') && w >= 250 && (h >= 350 || h / Math.max(w, 1) > 1.2);
+      });
+      const groups = new Map();
+      imgs.forEach(i => {
+        let p = i.parentElement;
+        for (let k = 0; k < 3 && p && p.children.length < 3; k++) p = p.parentElement;
+        if (!p) return;
+        if (!groups.has(p)) groups.set(p, []);
+        groups.get(p).push(i);
+      });
+      let best = null, bestList = [];
+      groups.forEach((list, el) => { if (list.length > bestList.length) { best = el; bestList = list; } });
+      const srcs = bestList.map(imgSrc);
+      const nums = srcs.map(s => { const m = s.split('?')[0].match(/(\d+)\.(?:jpe?g|png|webp|avif|gif)$/i); return m ? parseInt(m[1], 10) : null; }).filter(n => n !== null);
+      let seq = nums.length >= 3;
+      for (let k = 1; k < nums.length && seq; k++) if (nums[k] < nums[k - 1]) seq = false;
+      const ratios = bestList.map(i => { const w = i.naturalWidth || 1, h = i.naturalHeight || 0; return h / w; }).filter(r => r > 0);
+      const tall = ratios.length ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0;
+
+      const links = Array.from(document.querySelectorAll('a[href]')).filter(a =>
+        chapterRe.test(a.textContent || '') || chapterRe.test(a.getAttribute('href') || ''));
+      const lparents = new Map();
+      links.forEach(a => { const p = a.closest('ul,ol,table,section,div'); if (p) lparents.set(p, (lparents.get(p) || 0) + 1); });
+      let chapEl = null, chapN = 0;
+      lparents.forEach((n, el) => { if (n > chapN) { chapN = n; chapEl = el; } });
+
+      let textEl = null, textLen = 0;
+      document.querySelectorAll('article, main, section, div').forEach(el => {
+        const ps = el.querySelectorAll(':scope > p');
+        if (ps.length < 5) return;
+        let len = 0; ps.forEach(p => len += (p.textContent || '').length);
+        if (len > textLen) { textLen = len; textEl = el; }
+      });
+
+      const bodyText = (document.body && document.body.innerText || '').toLowerCase();
+      const modes = /(paginad|paged|page by page|una p[aá]gina|single page)/.test(bodyText) &&
+                    /(cascada|vertical|long strip|webtoon|scroll)/.test(bodyText);
+
+      send({
+        src: 'profile', url: location.href,
+        title: (document.querySelector('h1') || {}).textContent || document.title || '',
+        readerImages: bestList.length, readerSelector: best ? sel(best) + ' img' : '',
+        sample: srcs.slice(0, 3), sequential: seq, tallRatio: Math.round(tall * 100) / 100,
+        chapterLinks: chapN, chapterSelector: chapEl ? sel(chapEl) + ' a[href]' : '',
+        videos: document.querySelectorAll('video').length,
+        iframes: document.querySelectorAll('iframe').length,
+        textLength: textLen, textSelector: textEl ? sel(textEl) + ' > p' : '',
+        readerModes: modes
+      });
+    } catch (e) {}
+  };
+  let timer = null;
+  const later = () => { clearTimeout(timer); timer = setTimeout(profile, 1200); };
+  window.addEventListener('load', later);
+  window.addEventListener('scroll', later, { passive: true });
+  setTimeout(profile, 3000);
 })();
 """.trimIndent()
     }
