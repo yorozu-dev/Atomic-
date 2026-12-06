@@ -162,6 +162,20 @@ class PluginRunner(val plugin: PluginManifest) {
         return fromSel.ifEmpty { readerImages(doc) }.distinct()
     }
 
+    // ------------------------------------------------------------ novelas
+    suspend fun text(chapter: Chapter): List<String> {
+        val html = Http.get(chapter.url, referer = base)
+        val doc = Jsoup.parse(html, chapter.url)
+        val sel = plugin.actions[Action.PAGES]?.selectors?.get("text")
+        val fromSel = sel?.let { s -> doc.select(s).map { it.text().trim() } }.orEmpty().filter { it.isNotEmpty() }
+        if (fromSel.size >= 3) return fromSel
+        // heurística: el contenedor con más texto en <p> directos
+        val best = doc.select("article, main, section, div").maxByOrNull { el ->
+            el.children().filter { it.tagName() == "p" }.sumOf { it.text().length }
+        }
+        return best?.children()?.filter { it.tagName() == "p" }?.map { it.text().trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    }
+
     /** Heurística: el contenedor con más <img> de contenido es el lector. */
     private fun readerImages(doc: Document): List<String> {
         val groups = doc.select("img").groupBy { img ->

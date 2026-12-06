@@ -37,6 +37,12 @@ import dev.yorozu.atomic.ui.Nav
 import dev.yorozu.atomic.ui.RemoteImage
 import dev.yorozu.atomic.ui.Route
 import dev.yorozu.atomic.ui.TopBar
+import dev.yorozu.atomic.transformer.SiteType
+
+private fun open(plugin: PluginManifest, item: MangaItem, chapters: List<Chapter>, i: Int, page: Int = 0) {
+    if (plugin.type == SiteType.ANIME || plugin.type == SiteType.MOVIE) Nav.push(Route.Player(plugin, item, chapters, i))
+    else Nav.push(Route.Reader(plugin, item, chapters, i, page))
+}
 
 @Composable
 fun DetailsScreen(plugin: PluginManifest, item: MangaItem) {
@@ -66,7 +72,7 @@ fun DetailsScreen(plugin: PluginManifest, item: MangaItem) {
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(d.item.title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
-                            Text("${plugin.name} · ${d.chapters.size} capítulos", fontSize = 13.sp,
+                            Text("${plugin.name} · ${d.chapters.size} ${if (plugin.type == SiteType.ANIME) "episodios" else "capítulos"}", fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
                             val add = {
                                 LibraryRepository.toggle(LibraryEntry(plugin.id, d.item.title, item.url, d.item.cover))
@@ -77,8 +83,8 @@ fun DetailsScreen(plugin: PluginManifest, item: MangaItem) {
                                 val resumeIdx = entry?.lastChapterUrl?.let { u -> d.chapters.indexOfFirst { it.url == u } } ?: -1
                                 Button(
                                     onClick = {
-                                        if (resumeIdx >= 0) Nav.push(Route.Reader(plugin, d.item, d.chapters, resumeIdx, entry?.lastPage ?: 0))
-                                        else Nav.push(Route.Reader(plugin, d.item, d.chapters, d.chapters.lastIndex))
+                                        if (resumeIdx >= 0) open(plugin, d.item, d.chapters, resumeIdx, entry?.lastPage ?: 0)
+                                        else open(plugin, d.item, d.chapters, d.chapters.lastIndex)
                                     },
                                     shape = RoundedCornerShape(10.dp)
                                 ) { Text(if (resumeIdx >= 0) "Continuar" else "Leer") }
@@ -100,7 +106,7 @@ fun DetailsScreen(plugin: PluginManifest, item: MangaItem) {
                         color = if (read) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
                             .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
-                            .clickable { Nav.push(Route.Reader(plugin, d.item, d.chapters, i)) }
+                            .clickable { open(plugin, d.item, d.chapters, i) }
                             .padding(12.dp)
                     )
                 }

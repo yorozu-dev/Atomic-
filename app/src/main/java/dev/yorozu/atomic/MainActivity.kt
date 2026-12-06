@@ -34,6 +34,9 @@ import dev.yorozu.atomic.loader.BrowseScreen
 import dev.yorozu.atomic.loader.DetailsScreen
 import dev.yorozu.atomic.loader.Http
 import dev.yorozu.atomic.reader.ReaderScreen
+import dev.yorozu.atomic.reader.NovelReaderScreen
+import dev.yorozu.atomic.player.PlayerScreen
+import dev.yorozu.atomic.transformer.SiteType
 import dev.yorozu.atomic.ui.Nav
 import dev.yorozu.atomic.ui.Route
 import androidx.activity.compose.BackHandler
@@ -68,7 +71,14 @@ fun AtomicApp() {
     // Pantallas apiladas (explorar, ficha, lector) encima de las pestañas
     val top = Nav.stack.lastOrNull()
     if (top is Route.Reader) {
-        key(top) { ReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage) }
+        key(top) {
+            if (top.plugin.type == SiteType.NOVEL) NovelReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
+            else ReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
+        }
+        return
+    }
+    if (top is Route.Player) {
+        key(top) { PlayerScreen(top.plugin, top.item, top.episodes, top.index) }
         return
     }
 

@@ -8,6 +8,7 @@ import dev.yorozu.atomic.plugin.PluginManifest
 sealed interface Route {
     data class Browse(val plugin: PluginManifest) : Route
     data class Details(val plugin: PluginManifest, val item: MangaItem) : Route
+    data class Player(val plugin: PluginManifest, val item: MangaItem, val episodes: List<Chapter>, val index: Int) : Route
     data class Reader(val plugin: PluginManifest, val item: MangaItem, val chapters: List<Chapter>, val index: Int, val startPage: Int = 0) : Route
 }
 
