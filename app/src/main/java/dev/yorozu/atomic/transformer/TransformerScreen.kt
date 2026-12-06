@@ -216,6 +216,7 @@ fun TransformerScreen() {
                 Button(enabled = r.installable, onClick = {
                     val p = PluginRepository.buildFrom(r, loadedUrl ?: "https://${r.host}")
                     PluginRepository.install(p)
+                    dev.yorozu.atomic.plugin.DesignScraper.scrapeInto(p.id, p.baseUrl)
                     AppLog.i("Transformador", "Plugin ${p.name} instalado: " + p.actions.entries.joinToString(" | ") { (a, e) -> "${a.name} ${e.method} ${e.urlTemplate}" })
                     Toast.makeText(context, "Plugin ${p.name} instalado con ${p.actions.size} acciones", Toast.LENGTH_SHORT).show()
                     report = null

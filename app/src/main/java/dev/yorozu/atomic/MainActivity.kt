@@ -85,13 +85,15 @@ fun AtomicApp() {
     val top = Nav.stack.lastOrNull()
     if (top is Route.Reader) {
         key(top) {
-            if (top.plugin.type == SiteType.NOVEL) NovelReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
-            else ReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
+            dev.yorozu.atomic.plugin.PluginTheme(top.plugin) {
+                if (top.plugin.type == SiteType.NOVEL) NovelReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
+                else ReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage)
+            }
         }
         return
     }
     if (top is Route.Player) {
-        key(top) { PlayerScreen(top.plugin, top.item, top.episodes, top.index) }
+        key(top) { dev.yorozu.atomic.plugin.PluginTheme(top.plugin) { PlayerScreen(top.plugin, top.item, top.episodes, top.index) } }
         return
     }
 
@@ -117,8 +119,8 @@ fun AtomicApp() {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (top) {
-                is Route.Browse -> key(top) { BrowseScreen(top.plugin) }
-                is Route.Details -> key(top) { DetailsScreen(top.plugin, top.item) }
+                is Route.Browse -> key(top) { dev.yorozu.atomic.plugin.PluginTheme(top.plugin) { BrowseScreen(top.plugin) } }
+                is Route.Details -> key(top) { dev.yorozu.atomic.plugin.PluginTheme(top.plugin) { DetailsScreen(top.plugin, top.item) } }
                 else -> when (selected) {
                     1 -> TransformerScreen()
                     0 -> LibraryScreen()

@@ -59,8 +59,9 @@ fun EndpointEditor(host: String, target: EditTarget, onDismiss: () -> Unit, onSa
     var actions by remember { mutableStateOf(target.actions) }
     var ignore by remember { mutableStateOf(false) }
     var template by remember { mutableStateOf(target.template) }
-    var global by remember { mutableStateOf(true) }
+    var global by remember { mutableStateOf(false) }
     val word = LearnedRules.keywordOf(template)
+    val isImage = Regex("""\.(jpe?g|png|webp|gif|avif)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(target.sample + " " + template)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -81,12 +82,15 @@ fun EndpointEditor(host: String, target: EditTarget, onDismiss: () -> Unit, onSa
                     Action.entries.forEach { a ->
                         FilterChip(
                             selected = a in actions && !ignore,
-                            enabled = !ignore,
+                            // una imagen solo puede ser una página del lector
+                            enabled = !ignore && (!isImage || a == Action.PAGES),
                             onClick = { actions = if (a in actions) actions - a else actions + a },
                             label = { Text(a.label(), fontSize = 12.sp) }
                         )
                     }
                 }
+                Text(actionHelp(actions), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = ignore, onCheckedChange = { ignore = it })
                     Text("Ignorar (no sirve para el plugin)", fontSize = 13.sp)
@@ -100,9 +104,28 @@ fun EndpointEditor(host: String, target: EditTarget, onDismiss: () -> Unit, onSa
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
                 if (word != null && !ignore) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = global, onCheckedChange = { global = it })
-                    Text("Aprender también para otros sitios: URLs con /$word/", fontSize = 13.sp)
+                    Text("Aprender también para otros sitios: URLs con /$word/ (solo si siempre significa lo mismo)", fontSize = 13.sp)
                 }
             }
         }
     )
+}
+
+/** Qué significa cada acción, para no confundir la ficha con la lista o la imagen con la página. */
+fun actionHelp(sel: Set<Action>): String = if (sel.isEmpty())
+    "Ficha = la página de UN título (sinopsis + lista de capítulos). Populares/Recientes = páginas con MUCHOS títulos. " +
+        "Capítulos = de dónde sale la lista de capítulos. Páginas = las imágenes o el texto de UN capítulo."
+else sel.joinToString("\n") { a ->
+    "• " + a.label() + ": " + when (a) {
+        Action.SEARCH -> "devuelve resultados para lo que escribes ({query})."
+        Action.POPULAR -> "una página con muchos títulos, los más vistos."
+        Action.LATEST -> "una página con muchos títulos o capítulos recién subidos."
+        Action.DETAILS -> "la página de UN título: portada, sinopsis y sus capítulos. No es una imagen ni una API de capítulos."
+        Action.CHAPTERS -> "la lista de capítulos o episodios de un título."
+        Action.PAGES -> "las imágenes o el texto de UN capítulo (el lector)."
+        Action.EPISODES -> "la lista de episodios de un anime."
+        Action.VIDEO_SOURCES -> "el reproductor o el stream de UN episodio."
+        Action.LOGIN -> "iniciar sesión o comprobar la cuenta."
+        Action.LIBRARY_SYNC -> "tu biblioteca o favoritos en el sitio (requiere cuenta). No es el catálogo."
+    }
 }

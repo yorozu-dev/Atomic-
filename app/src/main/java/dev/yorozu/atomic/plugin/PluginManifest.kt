@@ -16,7 +16,8 @@ data class PluginManifest(
     val actions: Map<Action, Endpoint> = emptyMap(),
     val script: String? = null,
     val requiresAccount: Boolean = false,
-    val iframeHosts: List<String> = emptyList()   // servidores de video externos detectados
+    val iframeHosts: List<String> = emptyList(),  // servidores de video externos detectados
+    val design: SiteDesign? = null                // colores, tarjetas y buscador leídos del sitio
 ) {
     enum class Mode { API, HTML }
     enum class Action { SEARCH, POPULAR, LATEST, DETAILS, CHAPTERS, PAGES, EPISODES, VIDEO_SOURCES, LOGIN, LIBRARY_SYNC }

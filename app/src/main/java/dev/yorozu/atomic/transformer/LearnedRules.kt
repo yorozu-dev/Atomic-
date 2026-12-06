@@ -49,6 +49,18 @@ object LearnedRules {
                 }
             }
         }
+        // limpieza: una palabra global que dice "ficha/capítulos/páginas" rompe otros sitios, y una
+        // imagen nunca es ficha ni listado
+        val img = Regex("""\.(jpe?g|png|webp|gif|avif)(\?|$)""", RegexOption.IGNORE_CASE)
+        val structural = setOf(Action.DETAILS, Action.CHAPTERS, Action.PAGES, Action.LIBRARY_SYNC, Action.VIDEO_SOURCES)
+        val badK = keywords.filter { k -> k.actions.any { it in structural } }
+        val badR = rules.filter { r -> img.containsMatchIn(r.template ?: r.match) && r.actions.any { it != Action.PAGES } && !r.ignore }
+        if (badK.isNotEmpty() || badR.isNotEmpty()) {
+            keywords.removeAll(badK); rules.removeAll(badR)
+            AppLog.w("Reglas", "Se quitaron ${badK.size} palabras globales y ${badR.size} reglas incompatibles: " +
+                (badK.map { "/${it.word}/" } + badR.map { it.match }).joinToString())
+            save()
+        }
         AppLog.i("Reglas", "Cargadas ${rules.size} reglas de sitio y ${keywords.size} palabras aprendidas")
     }
 
@@ -98,7 +110,7 @@ object LearnedRules {
         rules += r
         AppLog.i("Reglas", "Aprendido en $site: $method $match → ${if (ignore) "IGNORAR" else actions.joinToString("+")}" +
             (r.template?.let { " · plantilla $it" } ?: ""))
-        if (global && !ignore && actions.isNotEmpty()) keywordOf(r.template ?: match)?.let { w ->
+        if (global && !ignore && actions.isNotEmpty() && actions.none { it == Action.DETAILS || it == Action.CHAPTERS || it == Action.PAGES }) keywordOf(r.template ?: match)?.let { w ->
             keywords.removeAll { it.word == w }
             keywords += Keyword(w, actions)
             AppLog.i("Reglas", "Palabra global aprendida: /$w/ → ${actions.joinToString("+")}")

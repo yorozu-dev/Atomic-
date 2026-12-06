@@ -31,7 +31,10 @@ object PluginRepository {
         // APIs primero; páginas HTML rellenan lo que falte
         // lo corregido por el usuario va primero para que no lo tape una deducción
         (report.endpoints + report.pages).sortedBy { if (it.note?.startsWith("Corregido") == true || it.note == "Añadido por ti") 0 else 1 }.forEach { e ->
+            val isImage = Regex("""\.(jpe?g|png|webp|gif|avif)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(e.template)
             e.actions.forEach { a ->
+                // una imagen solo puede ser una página del lector
+                if (isImage && a != PluginManifest.Action.PAGES) { AppLog.w("Plugins", "Se descarta ${a.name} para una imagen: ${e.template}"); return@forEach }
                 if (a !in actions) {
                     val sel = e.selectors.filterKeys { k ->
                         when (a) {
@@ -64,9 +67,17 @@ object PluginRepository {
 
     fun install(p: PluginManifest) {
         val existing = installed.indexOfFirst { it.id == p.id }
-        val toSave = if (existing >= 0) p.copy(version = installed[existing].version + 1) else p
+        val toSave = if (existing >= 0) p.copy(version = installed[existing].version + 1, design = p.design ?: installed[existing].design) else p
         File(dir, "${p.id}.json").writeText(toJson(toSave).toString(2))
         if (existing >= 0) installed[existing] = toSave else installed += toSave
+    }
+
+    fun updateDesign(id: String, d: SiteDesign) {
+        val i = installed.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val p = installed[i].copy(design = d, name = d.name?.takeIf { it.length in 2..24 && !it.contains("http") } ?: installed[i].name)
+        File(dir, "${p.id}.json").writeText(toJson(p).toString(2))
+        installed[i] = p
     }
 
     fun uninstall(p: PluginManifest) {
@@ -81,6 +92,7 @@ object PluginRepository {
         put("requiresAccount", p.requiresAccount)
         p.script?.let { put("script", it) }
         put("iframeHosts", JSONArray(p.iframeHosts))
+        p.design?.let { put("design", it.toJson()) }
         put("actions", JSONObject().apply {
             p.actions.forEach { (a, e) ->
                 put(a.name, JSONObject().apply {
@@ -115,7 +127,8 @@ object PluginRepository {
             actions = actions,
             script = if (j.has("script")) j.getString("script") else null,
             requiresAccount = j.optBoolean("requiresAccount"),
-            iframeHosts = (0 until (hosts?.length() ?: 0)).map { hosts!!.getString(it) }
+            iframeHosts = (0 until (hosts?.length() ?: 0)).map { hosts!!.getString(it) },
+            design = SiteDesign.fromJson(j.optJSONObject("design"))
         )
     }
 }

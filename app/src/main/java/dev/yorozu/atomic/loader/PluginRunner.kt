@@ -24,9 +24,13 @@ class PluginRunner(val plugin: PluginManifest) {
     private val origin = Uri.parse(base).let { "${it.scheme}://${it.host}" }
 
     /** Prefijo de las páginas de detalle (ej. "/series/"), sacado de la plantilla DETAILS. */
-    private val detailPrefix: String? = plugin.actions[Action.DETAILS]?.urlTemplate?.let { t ->
-        Uri.parse(t).pathSegments.firstOrNull()?.takeIf { '{' !in it }?.let { "/$it/" }
-    }
+    private val detailPrefix: String? = plugin.actions[Action.DETAILS]?.urlTemplate
+        // solo una página HTML del propio sitio sirve de molde (no una API, un JSON ni una imagen)
+        ?.takeIf { t -> !Regex("""/api/|/wp-json/|\.json|__data|\.(jpe?g|png|webp|gif)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+            Domains.sameSite(t, plugin.baseUrl) }
+        ?.let { t -> Uri.parse(t).pathSegments.firstOrNull()?.takeIf { '{' !in it }?.let { "/$it/" } }
+
+    private val design get() = dev.yorozu.atomic.plugin.PluginRepository.installed.firstOrNull { it.id == plugin.id }?.design ?: plugin.design
 
     private fun fill(template: String, query: String = "", page: Int = 1, id: String = ""): String =
         template.replace("{query}", URLEncoder.encode(query, "UTF-8"))
@@ -55,8 +59,40 @@ class PluginRunner(val plugin: PluginManifest) {
     suspend fun latest(page: Int = 1) = list(plugin.actions[Action.LATEST] ?: plugin.actions[Action.POPULAR], page = page)
 
     suspend fun search(query: String, page: Int = 1): List<MangaItem> {
-        val e = plugin.actions[Action.SEARCH] ?: Endpoint("GET", "$origin/?s={query}")
-        return list(e, query, page)
+        val e = plugin.actions[Action.SEARCH]
+        // catálogo completo sin {query} (el sitio filtra en el navegador): se descarga y se filtra aquí
+        if (e != null && "{query}" !in e.urlTemplate) {
+            val all = runCatching { list(e, "", page) }.getOrDefault(emptyList())
+            val hits = filterLocal(all, query)
+            AppLog.i("Plugin", "Búsqueda local en el catálogo (${all.size}): ${hits.size} coinciden con \"$query\"")
+            if (hits.isNotEmpty()) return hits
+        } else if (e != null) {
+            val r = runCatching { list(e, query, page) }.onFailure { AppLog.w("Plugin", "La búsqueda por endpoint falló", it) }.getOrDefault(emptyList())
+            if (r.isNotEmpty()) return r
+        }
+        // sin endpoint visible: se escribe en el buscador del sitio como lo haría una persona
+        val d = design
+        if (d?.searchInput != null) {
+            val (html, finalUrl) = WebFetcher.typeSearch(base, d.searchInput, d.searchTrigger, query)
+            val doc = Jsoup.parse(html, finalUrl)
+            val sameUrl = finalUrl.substringBefore('#').trimEnd('/') == base.substringBefore('#').trimEnd('/')
+            // resultados instantáneos: solo los enlaces nuevos; si navegó, toda la página de resultados
+            if (sameUrl) doc.select("a[data-atomic-old]").remove()
+            else AppLog.i("Plugin", "El buscador llevó a $finalUrl (se puede enseñar como Búsqueda)")
+            val items = itemsFromHtml(doc, emptyMap()).ifEmpty { itemsFromHtml(doc, emptyMap(), loose = true) }
+            logItems("buscador del sitio", items)
+            if (items.isNotEmpty()) return filterLocal(items, query).ifEmpty { items }
+        }
+        if (e == null) return list(Endpoint("GET", "$origin/?s={query}"), query, page)
+        return emptyList()
+    }
+
+    private fun norm(t: String) = java.text.Normalizer.normalize(t.lowercase(), java.text.Normalizer.Form.NFD)
+        .replace(Regex("""\p{M}+"""), "").replace(Regex("""[^a-z0-9 ]"""), " ")
+
+    private fun filterLocal(items: List<MangaItem>, query: String): List<MangaItem> {
+        val words = norm(query).split(' ').filter { it.isNotBlank() }
+        return items.filter { m -> val t = norm(m.title); words.all { it in t } }
     }
 
     private suspend fun list(e: Endpoint?, query: String = "", page: Int = 1): List<MangaItem> {
@@ -73,7 +109,10 @@ class PluginRunner(val plugin: PluginManifest) {
         val trimmed = body.trimStart()
         val isJson = trimmed.startsWith("{") || trimmed.startsWith("[")
         val items = if (isJson) itemsFromJson(trimmed)
-        else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap())
+        else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap()).ifEmpty {
+            // las tarjetas que el extractor de diseño vio en el sitio
+            design?.cardSelector?.let { cs -> itemsFromHtml(Jsoup.parse(body, url), mapOf("items" to cs)) }.orEmpty()
+        }
         logItems(if (isJson) "JSON" else "HTML", items)
         if (items.isNotEmpty()) return items
         if (isJson) {
@@ -91,11 +130,12 @@ class PluginRunner(val plugin: PluginManifest) {
         AppLog.i("Plugin", "${items.size} títulos desde $from" + items.take(3).joinToString("") { "\n    · ${it.title} → ${it.url}" })
     }
 
-    private fun itemsFromHtml(doc: Document, selectors: Map<String, String>): List<MangaItem> {
+    private fun itemsFromHtml(doc: Document, selectors: Map<String, String>, loose: Boolean = false): List<MangaItem> {
         val custom = selectors["items"]
-        val anchors: List<Element> = if (custom != null) doc.select(custom) else doc.select("a[href]").filter { a ->
+        val anchors: List<Element> = if (custom != null) runCatching { doc.select(custom).toList() }.getOrDefault(emptyList()) else doc.select("a[href]").filter { a ->
             val href = a.absUrl("href")
-            Domains.sameSite(href, site) && isDetailLink(href) && (a.selectFirst("img") != null || a.text().length > 2)
+            Domains.sameSite(href, site) && (isDetailLink(href) || loose && Uri.parse(href).pathSegments.size >= 2) &&
+                (a.selectFirst("img") != null || a.text().length > 2)
         }
         val seen = LinkedHashMap<String, MangaItem>()
         anchors.forEach { a ->
@@ -120,6 +160,8 @@ class PluginRunner(val plugin: PluginManifest) {
         return true
     }
 
+    private fun isChapterUrl(u: String) = Regex("""cap[ií]tulo|chapter|/ch?-?\d|view_uploads|/read/|/ver/|/viewer""", RegexOption.IGNORE_CASE).containsMatchIn(u)
+
     private fun isDetailLink(href: String): Boolean {
         val path = Uri.parse(href).path.orEmpty()
         if (detailPrefix != null) return path.startsWith(detailPrefix) && path.trimEnd('/').length > detailPrefix.length
@@ -131,10 +173,44 @@ class PluginRunner(val plugin: PluginManifest) {
             .map { img.absUrl(it).ifEmpty { img.attr(it) } }
             .firstOrNull { it.startsWith("http") && !it.startsWith("data:") }
 
-    private fun itemsFromJson(body: String): List<MangaItem> {
+    /** Receta para armar el enlace a la ficha desde un objeto JSON: prefijo/sufijo tomados de otro campo. */
+    private var recipe: Pair<String?, Boolean>? = null   // (campo, va antes del slug)
+
+    private suspend fun itemsFromJson(body: String): List<MangaItem> {
         val root = JSONTokener(body).nextValue()
         val arr = biggestObjectArray(root) ?: return emptyList()
-        val detailTpl = plugin.actions[Action.DETAILS]?.urlTemplate
+        val raw = itemsFromJsonRaw(arr)
+        if (raw.isEmpty() || detailPrefix == null) return raw
+        // se comprueba que el enlace armado exista; si no, se prueba "campo-slug" con los demás campos
+        if (recipe == null) {
+            val o = (0 until arr.length()).firstNotNullOfOrNull { arr.optJSONObject(it)?.takeIf { j -> j.has("slug") } }
+            val slug = o?.optString("slug").orEmpty()
+            recipe = null to true
+            if (o != null && slug.isNotBlank() && !Http.exists(abs(detailPrefix + slug, origin + "/"), origin + "/")) {
+                val found = o.keys().asSequence().filter { k -> k != "slug" }.mapNotNull { k ->
+                    (o.opt(k) as? String)?.takeIf { v -> Regex("""^[a-z0-9_-]{2,20}$""", RegexOption.IGNORE_CASE).matches(v) }?.let { k to it }
+                }.take(8).firstNotNullOfOrNull { (k, v) ->
+                    when {
+                        Http.exists(abs("$detailPrefix$v-$slug", origin + "/"), origin + "/") -> k to true
+                        Http.exists(abs("$detailPrefix$slug-$v", origin + "/"), origin + "/") -> k to false
+                        else -> null
+                    }
+                }
+                if (found != null) { recipe = found; AppLog.i("Plugin", "Enlace de ficha = $detailPrefix{${found.first}}-{slug}" + if (found.second) "" else " (al revés)") }
+            }
+        }
+        val (field, before) = recipe ?: return raw
+        if (field == null) return raw
+        val bySlug = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.associateBy { it.optString("slug") }
+        return raw.map { m ->
+            val slug = m.url.trimEnd('/').substringAfterLast('/')
+            val v = bySlug[slug]?.optString(field).orEmpty()
+            if (v.isBlank()) m else m.copy(url = abs(detailPrefix + if (before) "$v-$slug" else "$slug-$v", origin + "/"))
+        }
+    }
+
+    private fun itemsFromJsonRaw(arr: JSONArray): List<MangaItem> {
+        val detailTpl = plugin.actions[Action.DETAILS]?.urlTemplate?.takeIf { detailPrefix != null }
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             val title = pick(o, *TITLE_KEYS)?.takeIf { isTitle(it) } ?: return@mapNotNull null
@@ -200,9 +276,14 @@ class PluginRunner(val plugin: PluginManifest) {
         var doc = Jsoup.parse(fetchHtml(item.url, ready = ready), item.url)
         // la portada a veces enlaza a un capítulo (últimos subidos): se salta a su ficha real
         val dTpl = plugin.actions[Action.DETAILS]?.urlTemplate
-        if (dTpl != null && !dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl, item.url)) {
+        val looksLikeChapter = readerImages(doc).size >= 3 ||
+            plugin.actions[Action.PAGES]?.urlTemplate?.let { dev.yorozu.atomic.transformer.LearnedRules.sameShape(it, item.url) } == true
+        val tplOk = dTpl != null && detailPrefix != null
+        if (tplOk && !dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl!!, item.url) || !tplOk && looksLikeChapter) {
             val ficha = doc.select("a[href]").map { it.absUrl("href").substringBefore('#') }
-                .firstOrNull { it.isNotEmpty() && it != item.url && dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl, it) }
+                .firstOrNull { it.isNotEmpty() && it != item.url && Domains.sameSite(it, site) &&
+                    (if (tplOk) dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl!!, it)
+                     else Regex("/(library|manga|manhwa|manhua|series|comic|obra|novel)/[^/]+/?").containsMatchIn(Uri.parse(it).path.orEmpty()) && !isChapterUrl(it)) }
             if (ficha != null) {
                 AppLog.i("Plugin", "${item.url} es un capítulo; se abre su ficha $ficha")
                 item = item.copy(url = ficha)
@@ -221,7 +302,14 @@ class PluginRunner(val plugin: PluginManifest) {
             cSel == "@self" -> listOf(Chapter("Capítulo único", item.url))
             cSel != null -> doc.select(cSel).map { Chapter(it.text().trim().ifEmpty { "Capítulo" }, it.absUrl("href")) }
             else -> emptyList()
-        }.ifEmpty { guessChapters(doc, item.url) }.distinctBy { it.url }
+        }.ifEmpty { guessChapters(doc, item.url) }.distinctBy { it.url }.ifEmpty {
+            // lista oculta (modal de episodios, "ver todos"): se abre como lo haría una persona
+            if (plugin.type == dev.yorozu.atomic.transformer.SiteType.ANIME || plugin.type == dev.yorozu.atomic.transformer.SiteType.MOVIE ||
+                Regex("""[?&](ep|episode)=\d""").containsMatchIn(item.url)) {
+                val ex = Jsoup.parse(WebFetcher.expandList(item.url), item.url)
+                guessChapters(ex, item.url)
+            } else emptyList()
+        }
 
         AppLog.i("Plugin", "Ficha \"$title\": ${chapters.size} capítulos" + (if (cSel != null) " (selector $cSel)" else " (deducidos)") +
             chapters.take(3).joinToString("") { "\n    · ${it.name} → ${it.url}" })
@@ -236,7 +324,14 @@ class PluginRunner(val plugin: PluginManifest) {
         // anime sin lista en el HTML (se arma con JS): la URL del episodio dice cuál es; se generan 1..N
         val ep = Regex("""([?&](?:ep|episode)=)(\d+)""").find(pageUrl)
         if (links.isEmpty() && ep != null) {
-            val n = ep.groupValues[2].toInt().coerceIn(1, 2000)
+            // el total sale del modal abierto (meta atomic-episodes) o de los datos embebidos de la página
+            val html = doc.outerHtml()
+            val total = listOfNotNull(
+                doc.selectFirst("meta[name=atomic-episodes]")?.attr("content")?.toIntOrNull(),
+                Regex(""""?(?:totalEpisodes|episodeCount|total_episodes|episodes|episodios)"?\s*[:=]\s*(\d{1,4})""").findAll(html)
+                    .mapNotNull { it.groupValues[1].toIntOrNull() }.filter { it in 1..3000 }.maxOrNull()
+            ).maxOrNull() ?: 0
+            val n = maxOf(ep.groupValues[2].toInt(), total).coerceIn(1, 3000)
             AppLog.d("Plugin", "Sin lista de episodios en el HTML; se generan 1..$n desde la URL")
             return (n downTo 1).map { i -> Chapter("Episodio $i", pageUrl.replaceRange(ep.groups[2]!!.range, i.toString())) }
         }

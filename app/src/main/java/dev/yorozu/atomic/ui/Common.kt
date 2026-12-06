@@ -54,9 +54,10 @@ fun RemoteImage(url: String?, referer: String, modifier: Modifier = Modifier, cr
 
 @Composable
 fun CoverCard(title: String, cover: String?, referer: String, subtitle: String? = null, onClick: () -> Unit) {
+    val d = dev.yorozu.atomic.plugin.LocalSiteDesign.current
     Column(Modifier.clickable(onClick = onClick).padding(4.dp)) {
         RemoteImage(cover, referer,
-            Modifier.fillMaxWidth().aspectRatio(0.7f).clip(RoundedCornerShape(12.dp))
+            Modifier.fillMaxWidth().aspectRatio(d?.coverRatio ?: 0.7f).clip(MaterialTheme.shapes.medium)
                 .background(MaterialTheme.colorScheme.surfaceVariant))
         Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.padding(top = 4.dp))

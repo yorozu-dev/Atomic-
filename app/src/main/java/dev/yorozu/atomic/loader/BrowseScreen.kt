@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -46,6 +48,10 @@ fun BrowseScreen(plugin: PluginManifest) {
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    val design = dev.yorozu.atomic.plugin.LocalSiteDesign.current
+    // plugins instalados antes del extractor: se lee su diseño la primera vez que se abren
+    LaunchedEffect(plugin.id) { if (design == null) dev.yorozu.atomic.plugin.DesignScraper.scrapeInto(plugin.id, plugin.baseUrl) }
+
     LaunchedEffect(mode, submitted) {
         if (mode == 2 && submitted.isBlank()) return@LaunchedEffect
         loading = true; error = null
@@ -56,7 +62,9 @@ fun BrowseScreen(plugin: PluginManifest) {
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(horizontal = 12.dp)) {
-        TopBar(plugin.name, onBack = { Nav.pop() })
+        TopBar(plugin.name, onBack = { Nav.pop() }) {
+            design?.icon?.let { dev.yorozu.atomic.ui.RemoteImage(it, plugin.baseUrl, Modifier.padding(end = 8.dp).size(28.dp).clip(MaterialTheme.shapes.small), crop = true) }
+        }
         OutlinedTextField(
             value = query, onValueChange = { query = it }, singleLine = true,
             placeholder = { Text("Buscar en ${plugin.name}") }, shape = RoundedCornerShape(12.dp),
@@ -76,7 +84,7 @@ fun BrowseScreen(plugin: PluginManifest) {
                     modifier = Modifier.align(Alignment.Center).padding(24.dp))
                 items.isEmpty() -> Text("Sin resultados. Si el sitio usa otra estructura, vuelve a analizarlo navegando por su portada y buscador.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.Center).padding(24.dp))
-                else -> LazyVerticalGrid(GridCells.Adaptive(110.dp), Modifier.fillMaxSize()) {
+                else -> LazyVerticalGrid(design?.columns?.takeIf { it in 2..4 }?.let { GridCells.Fixed(it) } ?: GridCells.Adaptive(110.dp), Modifier.fillMaxSize()) {
                     items(items, key = { it.url }) { m ->
                         CoverCard(m.title, m.cover, runner.refererFor(m.url)) { Nav.push(Route.Details(plugin, m)) }
                     }

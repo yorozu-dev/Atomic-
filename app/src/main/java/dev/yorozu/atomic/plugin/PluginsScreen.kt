@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,6 +54,10 @@ fun PluginsScreen() {
                         .padding(14.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        p.design?.icon?.let {
+                            dev.yorozu.atomic.ui.RemoteImage(it, p.baseUrl, Modifier.padding(end = 10.dp).size(36.dp)
+                                .clip(RoundedCornerShape(9.dp)).background(p.design?.accent?.let { a -> androidx.compose.ui.graphics.Color(a.toInt()) } ?: MaterialTheme.colorScheme.surfaceVariant))
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
                                 color = MaterialTheme.colorScheme.onSurface)
@@ -72,6 +78,10 @@ fun PluginsScreen() {
                                 modifier = Modifier.padding(top = 6.dp))
                             Text(e.urlTemplate, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurface)
+                        }
+                        p.design?.let { d ->
+                            Text("Diseño: ${d.summary()}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp))
                         }
                         if (p.iframeHosts.isNotEmpty()) {
                             Text("Servidores de video: ${p.iframeHosts.joinToString()}", fontSize = 12.sp,
