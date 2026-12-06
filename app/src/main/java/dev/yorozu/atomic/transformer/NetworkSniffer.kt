@@ -101,7 +101,7 @@ class NetworkSniffer(private val webView: WebView) {
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 // Redirecciones de servidor (3xx) no pasan por shouldOverrideUrlLoading
-                if (!allowedMainFrame(url)) {
+                if (url.startsWith("http") && !allowedMainFrame(url)) {
                     view.stopLoading()
                     Domains.learned += Domains.site(url)
                     onBlockedNavigation?.invoke(url)
