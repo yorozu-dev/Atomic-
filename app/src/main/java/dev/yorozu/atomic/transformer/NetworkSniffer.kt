@@ -160,7 +160,9 @@ class NetworkSniffer(private val webView: WebView) {
             iframes = j.optInt("iframes"),
             textLength = j.optInt("textLength"),
             textSelector = j.optString("textSelector").ifEmpty { null },
-            readerModes = j.optBoolean("readerModes")
+            readerModes = j.optBoolean("readerModes"),
+            cardLinks = j.optInt("cardLinks"),
+            cardSelector = j.optString("cardSelector").ifEmpty { null }
         )
     }.getOrNull()
 
@@ -262,7 +264,11 @@ class NetworkSniffer(private val webView: WebView) {
         const r = i.getBoundingClientRect();
         const w = i.naturalWidth || r.width, h = i.naturalHeight || r.height;
         const src = imgSrc(i);
-        return src && !src.startsWith('data:') && w >= 250 && (h >= 350 || h / Math.max(w, 1) > 1.2);
+        if (!src || src.startsWith('data:') || w < 250 || !(h >= 350 || h / Math.max(w, 1) > 1.2)) return false;
+        // una imagen dentro de un enlace a otra página es una portada/tarjeta, no una página del lector
+        const a = i.closest('a[href]');
+        if (a) { const href = a.href.split('#')[0]; if (href && href !== location.href.split('#')[0]) return false; }
+        return true;
       });
       const groups = new Map();
       imgs.forEach(i => {
@@ -296,6 +302,16 @@ class NetworkSniffer(private val webView: WebView) {
         if (len > textLen) { textLen = len; textEl = el; }
       });
 
+      // tarjetas: enlaces con imagen hacia páginas distintas (listados, búsqueda, portada)
+      const cards = Array.from(document.querySelectorAll('a[href]')).filter(a => a.querySelector('img') && a.href.split('#')[0] !== location.href.split('#')[0]);
+      const cardHrefs = new Set(cards.map(a => a.href.split('#')[0]));
+      const cparents = new Map();
+      cards.forEach(a => { let p = a.parentElement; for (let k = 0; k < 4 && p && p.querySelectorAll('a[href] img').length < 4; k++) p = p.parentElement; if (p) cparents.set(p, (cparents.get(p) || 0) + 1); });
+      let cardEl = null, cardN = 0;
+      cparents.forEach((n, el) => { if (n > cardN) { cardN = n; cardEl = el; } });
+      // iframes que parecen reproductor: grandes y visibles
+      const bigIframes = Array.from(document.querySelectorAll('iframe')).filter(f => { const r = f.getBoundingClientRect(); return r.width >= 280 && r.height >= 150; }).length;
+
       const bodyText = (document.body && document.body.innerText || '').toLowerCase();
       const modes = /(paginad|paged|page by page|una p[aá]gina|single page)/.test(bodyText) &&
                     /(cascada|vertical|long strip|webtoon|scroll)/.test(bodyText);
@@ -307,7 +323,8 @@ class NetworkSniffer(private val webView: WebView) {
         sample: srcs.slice(0, 3), sequential: seq, tallRatio: Math.round(tall * 100) / 100,
         chapterLinks: chapN, chapterSelector: chapEl ? sel(chapEl) + ' a[href]' : '',
         videos: document.querySelectorAll('video').length,
-        iframes: document.querySelectorAll('iframe').length,
+        iframes: bigIframes,
+        cardLinks: cardHrefs.size, cardSelector: cardEl ? sel(cardEl) + ' a[href]:has(img)' : '',
         textLength: textLen, textSelector: textEl ? sel(textEl) + ' > p' : '',
         readerModes: modes
       });

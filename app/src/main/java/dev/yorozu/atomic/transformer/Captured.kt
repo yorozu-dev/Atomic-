@@ -51,5 +51,7 @@ data class PageProfile(
     val iframes: Int,
     val textLength: Int,
     val textSelector: String?,
-    val readerModes: Boolean        // botones de modo paginado / cascada detectados
+    val readerModes: Boolean,       // botones de modo paginado / cascada detectados
+    val cardLinks: Int = 0,         // tarjetas con portada que llevan a otras páginas
+    val cardSelector: String? = null
 )

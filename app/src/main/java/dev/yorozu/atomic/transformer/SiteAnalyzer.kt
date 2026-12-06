@@ -99,7 +99,9 @@ object SiteAnalyzer {
         val iframes = clean.filter { it.kind == Kind.IFRAME && !Domains.sameSite(it.url, host) }.map { it.url }.distinct()
         val images = firstParty.count { it.kind == Kind.IMAGE } +
             clean.count { it.kind == Kind.IMAGE && !Domains.sameSite(it.url, host) && "cdn" in it.url }
-        val hasVideo = videos.isNotEmpty() || iframes.isNotEmpty()
+        // un iframe suelto (anuncio, comentarios) no convierte un sitio en anime: debe verse un reproductor
+        val hasVideo = videos.isNotEmpty() ||
+            siteProfiles.values.any { (it.videos > 0 || it.iframes > 0) && it.readerImages < 3 && it.cardLinks < 8 }
         val urls = firstParty.joinToString(" ") { it.url.lowercase() } + " " + host.lowercase()
 
         val type = when {
@@ -154,6 +156,23 @@ object SiteAnalyzer {
         if (p == null) {
             return DetectedEndpoint(setOfNotNull(byUrl), "GET", template(url), url, false, null)
         }
+        // Listados (búsqueda, portada, populares): solo su acción + selector de tarjetas.
+        // Sus tarjetas traen textos "Chapter N" e iframes de anuncios que NO son de esta página.
+        val path = android.net.Uri.parse(url).path.orEmpty().trim('/')
+        val isSearch = byUrl == Action.SEARCH
+        val isListing = isSearch || byUrl == Action.POPULAR || byUrl == Action.LATEST ||
+            (p.cardLinks >= 8 && p.readerImages < 3 && p.textLength < 3000 && p.videos == 0)
+        if (isListing) {
+            when {
+                byUrl != null && byUrl != Action.DETAILS -> actions += byUrl
+                path.isEmpty() -> { actions += Action.POPULAR; actions += Action.LATEST }
+                else -> actions += Action.LATEST
+            }
+            p.cardSelector?.let { selectors["items"] = it }
+            return DetectedEndpoint(actions, "GET", template(url), url, false, null, selectors,
+                "Listado: ${p.cardLinks} títulos")
+        }
+
         val hasReader = p.readerImages >= 3
         val hasChapters = p.chapterLinks >= 2
         val hasText = p.textLength >= 3000

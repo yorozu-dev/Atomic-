@@ -36,6 +36,8 @@ object PluginRepository {
                             PluginManifest.Action.CHAPTERS -> k == "chapters"
                             PluginManifest.Action.DETAILS -> k == "title" || k == "cover"
                             PluginManifest.Action.VIDEO_SOURCES -> k == "video"
+                            PluginManifest.Action.SEARCH, PluginManifest.Action.POPULAR,
+                            PluginManifest.Action.LATEST -> k == "items"
                             else -> false
                         }
                     }
