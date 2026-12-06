@@ -70,8 +70,9 @@ fun TransformerScreen() {
     val siteHost = ss.siteHost
 
     fun go() {
-        var url = ss.input.trim()
-        if (!url.startsWith("http")) url = "https://$url"
+        var url = ss.input.trim().replace(Regex("""^(https?://)+""", RegexOption.IGNORE_CASE), "")
+        // el dominio siempre en minúsculas (Miruro.cx -> miruro.cx); el resto se respeta
+        url = "https://" + url.substringBefore('/').lowercase() + (if ('/' in url) "/" + url.substringAfter('/') else "")
         val newHost = Domains.host(url)
         // mismo sitio: se conserva lo ya mapeado; sitio nuevo: se empieza de cero
         if (Domains.site(newHost) != Domains.site(ss.siteHost)) {

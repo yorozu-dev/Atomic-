@@ -56,7 +56,7 @@ fun NovelReaderScreen(plugin: PluginManifest, item: MangaItem, chapters: List<Ch
     val t = themes[themeIdx]
 
     LaunchedEffect(chapter.url) {
-        runCatching { runner.text(chapter) }.onSuccess { paragraphs = it }.onFailure { error = it.message ?: "Error"; dev.yorozu.atomic.log.AppLog.e("Novela", "Error", it) }
+        runCatching { runner.text(chapter) }.onSuccess { paragraphs = it }.onFailure { error = it.message ?: "Error"; if (it !is kotlinx.coroutines.CancellationException) dev.yorozu.atomic.log.AppLog.e("Novela", "Error", it) }
     }
 
     Box(Modifier.fillMaxSize().background(t.bg)) {

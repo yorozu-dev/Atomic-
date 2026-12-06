@@ -53,7 +53,7 @@ fun ReaderScreen(plugin: PluginManifest, item: MangaItem, chapters: List<Chapter
     val referer = runner.refererFor(chapter.url)
 
     LaunchedEffect(chapter.url) {
-        runCatching { runner.pages(chapter) }.onSuccess { pages = it }.onFailure { error = it.message ?: "Error"; dev.yorozu.atomic.log.AppLog.e("Lector", "Error", it) }
+        runCatching { runner.pages(chapter) }.onSuccess { pages = it }.onFailure { error = it.message ?: "Error"; if (it !is kotlinx.coroutines.CancellationException) dev.yorozu.atomic.log.AppLog.e("Lector", "Error", it) }
     }
     LaunchedEffect(current, pages) {
         if (pages != null) LibraryRepository.saveProgress(item.url, chapter.url, chapter.name, current)

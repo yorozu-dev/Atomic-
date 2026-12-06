@@ -45,7 +45,7 @@ object SiteAnalyzer {
     private val staticExt = Regex("""\.(js|css|woff2?|ttf|svg|ico|map)(\?|$)""", RegexOption.IGNORE_CASE)
 
     private val actionRules: List<Pair<Action, Regex>> = listOf(
-        Action.SEARCH to Regex("""search|buscar|busqueda|[?&](q|query|keyword|s)=""", RegexOption.IGNORE_CASE),
+        Action.SEARCH to Regex("""search|buscar|busqueda|[?&](q|query|keyword|s)=|[?&](title|titulo|name)=[^&]""", RegexOption.IGNORE_CASE),
         Action.VIDEO_SOURCES to Regex("""m3u8|/source|/sources|/player|/embed|/stream|/video|/servers?|/watch/|/ver/""", RegexOption.IGNORE_CASE),
         Action.PAGES to Regex("""/pages?|/images|/reader|/read/|/leer""", RegexOption.IGNORE_CASE),
         Action.EPISODES to Regex("""episod""", RegexOption.IGNORE_CASE),
@@ -53,13 +53,13 @@ object SiteAnalyzer {
         Action.POPULAR to Regex("""popular|trending|top|ranking""", RegexOption.IGNORE_CASE),
         Action.LATEST to Regex("""latest|recent|nuevo|new|updates|ultimos|schedule|horario|calendar|airing""", RegexOption.IGNORE_CASE),
         Action.DETAILS to Regex("""/manga/|/anime/|/series/|/title/|/comic/|/novel/|/detail|/info|/obra""", RegexOption.IGNORE_CASE),
-        Action.LOGIN to Regex("""login|signin|auth|session""", RegexOption.IGNORE_CASE),
+        Action.LOGIN to Regex("""login|signin|/auth(/|\?|$)|/session""", RegexOption.IGNORE_CASE),
         Action.LIBRARY_SYNC to Regex("""bookmark|favorit|library|biblioteca|follow|history""", RegexOption.IGNORE_CASE)
     )
 
     /** Endpoints que registran visitas o métricas: no devuelven contenido y no sirven al plugin. */
     private val trackingApi = Regex(
-        """/views?(/|\?|$)|/view-?count|/hits?(/|\?|$)|/counter|/stats?(/|\?|$)|/track|/log(/|\?|$)|/ping|/heartbeat|admin-ajax\.php.*action=.*(view|count|visit)""",
+        """/views?(/|\?|$)|/view-?count|/hits?(/|\?|$)|/counter|/stats?(/|\?|$)|/track|/log(/|\?|$)|/ping|/heartbeat|/reactions?(/|\?|$)|/comments?(/|\?|$)|/likes?(/|\?|$)|/auth/check|/notifications?|admin-ajax\.php.*action=.*(view|count|visit)""",
         RegexOption.IGNORE_CASE)
 
     private val numberedImage = Regex("""^(.*/)([^/]*?)(\d+)\.(jpe?g|png|webp|avif|gif)$""", RegexOption.IGNORE_CASE)
@@ -81,6 +81,7 @@ object SiteAnalyzer {
         val pageParam = Regex("""([?&]page=)\d+""", RegexOption.IGNORE_CASE)
         val epParam = Regex("""([?&](?:ep|episode|episodio|e)=)\d+""", RegexOption.IGNORE_CASE)
         return url
+            .replace(Regex("""([?&])_=\d+&?"""), "$1").trimEnd('?', '&')
             .replace(searchParam, "$1{query}")
             .replace(pageParam, "$1{page}")
             .replace(epParam, "$1{ep}")
@@ -139,7 +140,17 @@ object SiteAnalyzer {
                 )
             }
         } else pages0
-        val pages2 = (listOfNotNull(imagePattern) + pages1).take(40)
+        // un capítulo con selector de capítulos (dropdown) no es la ficha si existe una ficha de verdad
+        val realDetails = pages1.any { Action.CHAPTERS in it.actions && Action.PAGES !in it.actions &&
+            it.actions.none { a -> a == Action.SEARCH || a == Action.POPULAR || a == Action.LATEST } }
+        val pages1b = if (!realDetails) pages1 else pages1.map { e ->
+            if (Action.PAGES in e.actions && Action.DETAILS in e.actions && e.selectors["chapters"] != "@self")
+                e.copy(actions = linkedSetOf(Action.PAGES) + (e.actions - Action.DETAILS - Action.CHAPTERS),
+                    selectors = e.selectors.filterKeys { it.startsWith("pages") || it == "text" },
+                    note = "Capítulo (su lista de capítulos es solo el selector del lector)")
+            else e
+        }
+        val pages2 = (listOfNotNull(imagePattern) + pages1b).take(40)
 
         // lo que el usuario corrigió a mano pesa más que cualquier deducción
         val siteRules = LearnedRules.siteRules(host)
@@ -167,8 +178,15 @@ object SiteAnalyzer {
         val images = firstParty.filter { it.kind == Kind.IMAGE }.sumOf { it.count } +
             clean.filter { it.kind == Kind.IMAGE && !Domains.sameSite(it.url, host) && "cdn" in it.url }.sumOf { it.count }
         // un iframe suelto (anuncio, comentarios) no convierte un sitio en anime: debe verse un reproductor
-        val hasVideo = videos.isNotEmpty() ||
-            siteProfiles.values.any { (it.videos > 0 || it.iframes > 0) && !isReader(it) && it.cardLinks < 8 }
+        // un video decorativo (promo de la portada) tampoco: si hay lectores de imágenes y ningún
+        // stream real (m3u8/mpd), el sitio es de lectura
+        val streams = clean.count { it.kind == Kind.VIDEO_STREAM }
+        val promo = Regex("""promo|novedad|banner|intro|hero|background|bg[-_.]|trailer|teaser|loop""", RegexOption.IGNORE_CASE)
+        val realVideos = videos.filter { !promo.containsMatchIn(it.substringAfterLast('/')) }
+        val readingSite = readerProfiles.isNotEmpty() && streams == 0
+        val hasVideo = !readingSite && (realVideos.isNotEmpty() ||
+            siteProfiles.values.any { (it.videos > 0 || it.iframes > 0) && !isReader(it) && it.cardLinks < 8 })
+        if (readingSite && videos.isNotEmpty()) AppLog.d("Analizador", "Video ignorado (sitio de lectura): ${videos.first()}")
         val urls = firstParty.joinToString(" ") { it.url.lowercase() } + " " + host.lowercase()
 
         val type = when {
@@ -307,7 +325,7 @@ object SiteAnalyzer {
         val isSearch = byUrl == Action.SEARCH
         val isListing = isSearch || path.isEmpty() || byUrl == Action.POPULAR || byUrl == Action.LATEST ||
             Regex("""^(page/\d+|category/.*|tag/.*|genre/.*|genero/.*)$""").matches(path) ||
-            (p.cardLinks >= 8 && !isReader(p) && p.textLength < 3000 && p.videos == 0)
+            (p.cardLinks >= 8 && !isReader(p) && p.textLength < 3000 && (p.videos == 0 || (p.cardLinks >= 20 && p.chapterLinks < 20)))
         if (isListing) {
             when {
                 byUrl != null && byUrl != Action.DETAILS -> actions += byUrl
@@ -322,7 +340,8 @@ object SiteAnalyzer {
         val hasReader = isReader(p)
         val hasChapters = p.chapterLinks >= 2
         val hasText = p.textLength >= 3000
-        val hasVideo = p.videos > 0 || p.iframes > 0
+        // el <video> de una página con lector o lista de capítulos suele ser decorativo
+        val hasVideo = p.iframes > 0 && !hasReader || p.videos > 0 && !hasReader && p.chapterLinks < 20
 
         if (byUrl == Action.DETAILS || (hasChapters && hasReader) || (hasReader && p.title.isNotBlank() && byUrl != Action.PAGES)) {
             actions += Action.DETAILS

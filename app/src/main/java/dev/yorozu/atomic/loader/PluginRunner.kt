@@ -194,11 +194,25 @@ class PluginRunner(val plugin: PluginManifest) {
     }
 
     // ------------------------------------------------------------ ficha
-    suspend fun details(item: MangaItem): MangaDetails {
-        val html = fetchHtml(item.url, ready = plugin.actions[Action.CHAPTERS]?.selectors?.get("chapters")?.takeIf { it != "@self" })
-        val doc = Jsoup.parse(html, item.url)
+    suspend fun details(item0: MangaItem): MangaDetails {
+        val ready = plugin.actions[Action.CHAPTERS]?.selectors?.get("chapters")?.takeIf { it != "@self" }
+        var item = item0
+        var doc = Jsoup.parse(fetchHtml(item.url, ready = ready), item.url)
+        // la portada a veces enlaza a un capítulo (últimos subidos): se salta a su ficha real
+        val dTpl = plugin.actions[Action.DETAILS]?.urlTemplate
+        if (dTpl != null && !dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl, item.url)) {
+            val ficha = doc.select("a[href]").map { it.absUrl("href").substringBefore('#') }
+                .firstOrNull { it.isNotEmpty() && it != item.url && dev.yorozu.atomic.transformer.LearnedRules.sameShape(dTpl, it) }
+            if (ficha != null) {
+                AppLog.i("Plugin", "${item.url} es un capítulo; se abre su ficha $ficha")
+                item = item.copy(url = ficha)
+                doc = Jsoup.parse(fetchHtml(ficha, ready = ready), ficha)
+            }
+        }
         val dSel = plugin.actions[Action.DETAILS]?.selectors ?: emptyMap()
-        val title = doc.selectFirst(dSel["title"] ?: "h1")?.text()?.takeIf { it.isNotBlank() } ?: item.title
+        val ogTitle = doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
+        val title = listOf(doc.selectFirst(dSel["title"] ?: "h1")?.text(), ogTitle?.substringBefore(" - ")?.substringBefore(" | "), item.title)
+            .map { it?.trim().orEmpty() }.firstOrNull { isTitle(it) } ?: item.title
         val cover = doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() } ?: item.cover
         val desc = doc.selectFirst("meta[property=og:description], meta[name=description]")?.attr("content")
 
@@ -215,9 +229,17 @@ class PluginRunner(val plugin: PluginManifest) {
     }
 
     private fun guessChapters(doc: Document, pageUrl: String): List<Chapter> {
-        val re = Regex("chapter|cap[ií]tulo|\\bcap\\.?\\s*\\d|\\bch\\.?\\s*\\d", RegexOption.IGNORE_CASE)
+        val re = Regex("chapter|cap[ií]tulo|\\bcap\\.?\\s*\\d|\\bch\\.?\\s*\\d|episod|\\bep\\.?\\s*\\d|[?&]ep=\\d", RegexOption.IGNORE_CASE)
         val links = doc.select("a[href]").filter { re.containsMatchIn(it.text()) || re.containsMatchIn(it.attr("href")) }
+            .filter { Domains.sameSite(it.absUrl("href"), site) }
             .map { Chapter(it.text().trim().ifEmpty { "Capítulo" }, it.absUrl("href")) }
+        // anime sin lista en el HTML (se arma con JS): la URL del episodio dice cuál es; se generan 1..N
+        val ep = Regex("""([?&](?:ep|episode)=)(\d+)""").find(pageUrl)
+        if (links.isEmpty() && ep != null) {
+            val n = ep.groupValues[2].toInt().coerceIn(1, 2000)
+            AppLog.d("Plugin", "Sin lista de episodios en el HTML; se generan 1..$n desde la URL")
+            return (n downTo 1).map { i -> Chapter("Episodio $i", pageUrl.replaceRange(ep.groups[2]!!.range, i.toString())) }
+        }
         // sin lista: si la propia página tiene lector, es un capítulo único
         return links.ifEmpty {
             if (readerImages(doc).size >= 3) listOf(Chapter("Capítulo único", pageUrl)) else emptyList()
