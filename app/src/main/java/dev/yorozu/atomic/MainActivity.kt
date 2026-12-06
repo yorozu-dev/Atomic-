@@ -28,6 +28,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import dev.yorozu.atomic.transformer.TransformerScreen
 import dev.yorozu.atomic.plugin.PluginRepository
+import dev.yorozu.atomic.library.LibraryRepository
+import dev.yorozu.atomic.library.LibraryScreen
+import dev.yorozu.atomic.loader.BrowseScreen
+import dev.yorozu.atomic.loader.DetailsScreen
+import dev.yorozu.atomic.loader.Http
+import dev.yorozu.atomic.reader.ReaderScreen
+import dev.yorozu.atomic.ui.Nav
+import dev.yorozu.atomic.ui.Route
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.key
 import dev.yorozu.atomic.plugin.PluginsScreen
 import dev.yorozu.atomic.ui.theme.AtomicTheme
 
@@ -36,6 +46,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         PluginRepository.init(applicationContext)
+        LibraryRepository.init(applicationContext)
+        Http.init(applicationContext)
         setContent { AtomicTheme { AtomicApp() } }
     }
 }
@@ -49,7 +61,16 @@ fun AtomicApp() {
         Tab("Transformador", Icons.Outlined.AutoAwesome),
         Tab("Plugins", Icons.Outlined.Extension)
     )
-    var selected by rememberSaveable { mutableIntStateOf(1) }
+    var selected by rememberSaveable { mutableIntStateOf(0) }
+
+    BackHandler(enabled = Nav.stack.isNotEmpty()) { Nav.pop() }
+
+    // Pantallas apiladas (explorar, ficha, lector) encima de las pestañas
+    val top = Nav.stack.lastOrNull()
+    if (top is Route.Reader) {
+        key(top) { ReaderScreen(top.plugin, top.item, top.chapters, top.index, top.startPage) }
+        return
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -58,7 +79,7 @@ fun AtomicApp() {
                 tabs.forEachIndexed { i, t ->
                     NavigationBarItem(
                         selected = selected == i,
-                        onClick = { selected = i },
+                        onClick = { selected = i; Nav.stack.clear() },
                         icon = { Icon(t.icon, contentDescription = t.label) },
                         label = { Text(t.label) },
                         colors = NavigationBarItemDefaults.colors(
@@ -72,10 +93,14 @@ fun AtomicApp() {
         }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            when (selected) {
-                1 -> TransformerScreen()
-                0 -> Placeholder("Tu biblioteca aparecerá aquí")
-                else -> PluginsScreen()
+            when (top) {
+                is Route.Browse -> key(top) { BrowseScreen(top.plugin) }
+                is Route.Details -> key(top) { DetailsScreen(top.plugin, top.item) }
+                else -> when (selected) {
+                    1 -> TransformerScreen()
+                    0 -> LibraryScreen()
+                    else -> PluginsScreen()
+                }
             }
         }
     }

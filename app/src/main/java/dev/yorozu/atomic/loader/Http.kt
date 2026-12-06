@@ -1,0 +1,43 @@
+package dev.yorozu.atomic.loader
+
+import android.content.Context
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/** Cliente HTTP que reutiliza las cookies y el User-Agent del WebView (sesión del sitio). */
+object Http {
+    var userAgent: String = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+        private set
+
+    val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    fun init(context: Context) {
+        runCatching { userAgent = WebSettings.getDefaultUserAgent(context) }
+    }
+
+    fun headersFor(url: String, referer: String? = null): Map<String, String> = buildMap {
+        put("User-Agent", userAgent)
+        CookieManager.getInstance().getCookie(url)?.let { put("Cookie", it) }
+        referer?.let { put("Referer", it) }
+    }
+
+    suspend fun get(url: String, referer: String? = null, extra: Map<String, String> = emptyMap()): String =
+        withContext(Dispatchers.IO) {
+            val b = Request.Builder().url(url)
+            (headersFor(url, referer) + extra).forEach { (k, v) -> b.header(k, v) }
+            client.newCall(b.build()).execute().use { r ->
+                if (!r.isSuccessful) throw IOException("HTTP ${r.code} en $url")
+                r.body?.string().orEmpty()
+            }
+        }
+}

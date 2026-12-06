@@ -1,0 +1,178 @@
+package dev.yorozu.atomic.loader
+
+import android.net.Uri
+import dev.yorozu.atomic.plugin.Endpoint
+import dev.yorozu.atomic.plugin.PluginManifest
+import dev.yorozu.atomic.plugin.PluginManifest.Action
+import dev.yorozu.atomic.transformer.Domains
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.net.URLEncoder
+
+/**
+ * Ejecuta un plugin declarativo: rellena plantillas, descarga con la sesión del sitio
+ * y extrae datos con los selectores detectados o con heurísticas genéricas.
+ */
+class PluginRunner(val plugin: PluginManifest) {
+    private val base = plugin.baseUrl
+    private val site = Domains.site(plugin.baseUrl)
+    private val origin = Uri.parse(base).let { "${it.scheme}://${it.host}" }
+
+    /** Prefijo de las páginas de detalle (ej. "/series/"), sacado de la plantilla DETAILS. */
+    private val detailPrefix: String? = plugin.actions[Action.DETAILS]?.urlTemplate?.let { t ->
+        Uri.parse(t).pathSegments.firstOrNull()?.let { "/$it/" }
+    }
+
+    private fun fill(template: String, query: String = "", page: Int = 1, id: String = ""): String =
+        template.replace("{query}", URLEncoder.encode(query, "UTF-8"))
+            .replace("{page}", page.toString())
+            .replace("{id}", id)
+
+    private fun abs(href: String, from: String = base): String =
+        runCatching { java.net.URL(java.net.URL(from), href).toString() }.getOrDefault(href)
+
+    // ------------------------------------------------------------ listados
+    suspend fun popular(page: Int = 1) = list(plugin.actions[Action.POPULAR] ?: plugin.actions[Action.LATEST], page = page)
+    suspend fun latest(page: Int = 1) = list(plugin.actions[Action.LATEST] ?: plugin.actions[Action.POPULAR], page = page)
+
+    suspend fun search(query: String, page: Int = 1): List<MangaItem> {
+        val e = plugin.actions[Action.SEARCH] ?: Endpoint("GET", "$origin/?s={query}")
+        return list(e, query, page)
+    }
+
+    private suspend fun list(e: Endpoint?, query: String = "", page: Int = 1): List<MangaItem> {
+        val url = if (e != null) fill(e.urlTemplate, query, page) else base
+        val body = Http.get(url, referer = base, extra = e?.headers ?: emptyMap())
+        val trimmed = body.trimStart()
+        return if (trimmed.startsWith("{") || trimmed.startsWith("[")) itemsFromJson(trimmed)
+        else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap())
+    }
+
+    private fun itemsFromHtml(doc: Document, selectors: Map<String, String>): List<MangaItem> {
+        val custom = selectors["items"]
+        val anchors: List<Element> = if (custom != null) doc.select(custom) else doc.select("a[href]").filter { a ->
+            val href = a.absUrl("href")
+            Domains.sameSite(href, site) && isDetailLink(href) && (a.selectFirst("img") != null || a.text().length > 2)
+        }
+        val seen = LinkedHashMap<String, MangaItem>()
+        anchors.forEach { a ->
+            val href = a.absUrl("href").ifEmpty { abs(a.attr("href")) }.substringBefore('#')
+            val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
+            val title = listOf(a.attr("title"), img?.attr("alt").orEmpty(), a.text())
+                .map { it.trim() }.firstOrNull { it.length > 1 } ?: return@forEach
+            val cover = img?.let { imageUrl(it) }
+            val prev = seen[href]
+            if (prev == null || (prev.cover == null && cover != null) || prev.title.length < title.length && cover != null)
+                seen[href] = MangaItem(title, href, cover ?: prev?.cover)
+        }
+        return seen.values.toList()
+    }
+
+    private fun isDetailLink(href: String): Boolean {
+        val path = Uri.parse(href).path.orEmpty()
+        if (detailPrefix != null) return path.startsWith(detailPrefix) && path.trimEnd('/').length > detailPrefix.length
+        return Regex("/(manga|manhwa|series|comic|anime|novel|title|obra)/[^/]+").containsMatchIn(path)
+    }
+
+    private fun imageUrl(img: Element): String? =
+        listOf("data-src", "data-lazy-src", "data-original", "data-cfsrc", "src")
+            .map { img.absUrl(it).ifEmpty { img.attr(it) } }
+            .firstOrNull { it.startsWith("http") && !it.startsWith("data:") }
+
+    private fun itemsFromJson(body: String): List<MangaItem> {
+        val root = JSONTokener(body).nextValue()
+        val arr = biggestObjectArray(root) ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val title = pick(o, "title", "name", "titulo", "nombre") ?: return@mapNotNull null
+            val link = pick(o, "url", "link", "href", "permalink")
+                ?: pick(o, "slug", "id")?.let { s -> (detailPrefix ?: "/manga/") + s }
+                ?: return@mapNotNull null
+            val cover = pick(o, "cover", "coverUrl", "cover_url", "thumbnail", "thumb", "image", "poster", "img")
+            MangaItem(title, abs(link, origin + "/"), cover?.let { abs(it, origin + "/") })
+        }
+    }
+
+    private fun pick(o: JSONObject, vararg keys: String): String? {
+        for (k in keys) {
+            val v = o.opt(k) ?: continue
+            when (v) {
+                is String -> if (v.isNotBlank()) return v
+                is Number -> return v.toString()
+                is JSONObject -> pick(v, "url", "src", "large", "medium", "original", "en", "es")?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun biggestObjectArray(v: Any?): JSONArray? {
+        var best: JSONArray? = null
+        fun walk(x: Any?) {
+            when (x) {
+                is JSONArray -> {
+                    if (x.length() > 0 && x.opt(0) is JSONObject && x.length() > (best?.length() ?: 0)) best = x
+                    for (i in 0 until x.length()) walk(x.opt(i))
+                }
+                is JSONObject -> x.keys().forEach { walk(x.opt(it)) }
+            }
+        }
+        walk(v)
+        return best
+    }
+
+    // ------------------------------------------------------------ ficha
+    suspend fun details(item: MangaItem): MangaDetails {
+        val html = Http.get(item.url, referer = base)
+        val doc = Jsoup.parse(html, item.url)
+        val dSel = plugin.actions[Action.DETAILS]?.selectors ?: emptyMap()
+        val title = doc.selectFirst(dSel["title"] ?: "h1")?.text()?.takeIf { it.isNotBlank() } ?: item.title
+        val cover = doc.selectFirst("meta[property=og:image]")?.attr("content")?.takeIf { it.isNotBlank() } ?: item.cover
+        val desc = doc.selectFirst("meta[property=og:description], meta[name=description]")?.attr("content")
+
+        val cSel = plugin.actions[Action.CHAPTERS]?.selectors?.get("chapters")
+        val chapters = when {
+            cSel == "@self" -> listOf(Chapter("Capítulo único", item.url))
+            cSel != null -> doc.select(cSel).map { Chapter(it.text().trim().ifEmpty { "Capítulo" }, it.absUrl("href")) }
+            else -> emptyList()
+        }.ifEmpty { guessChapters(doc, item.url) }.distinctBy { it.url }
+
+        return MangaDetails(MangaItem(title, item.url, cover), desc, chapters)
+    }
+
+    private fun guessChapters(doc: Document, pageUrl: String): List<Chapter> {
+        val re = Regex("chapter|cap[ií]tulo|\\bcap\\.?\\s*\\d|\\bch\\.?\\s*\\d", RegexOption.IGNORE_CASE)
+        val links = doc.select("a[href]").filter { re.containsMatchIn(it.text()) || re.containsMatchIn(it.attr("href")) }
+            .map { Chapter(it.text().trim().ifEmpty { "Capítulo" }, it.absUrl("href")) }
+        // sin lista: si la propia página tiene lector, es un capítulo único
+        return links.ifEmpty {
+            if (readerImages(doc).size >= 3) listOf(Chapter("Capítulo único", pageUrl)) else emptyList()
+        }
+    }
+
+    // ------------------------------------------------------------ páginas
+    suspend fun pages(chapter: Chapter): List<String> {
+        val html = Http.get(chapter.url, referer = base)
+        val doc = Jsoup.parse(html, chapter.url)
+        val sel = plugin.actions[Action.PAGES]?.selectors?.get("pages")
+        val fromSel = sel?.let { s -> doc.select(s).mapNotNull { imageUrl(it) } }.orEmpty()
+        return fromSel.ifEmpty { readerImages(doc) }.distinct()
+    }
+
+    /** Heurística: el contenedor con más <img> de contenido es el lector. */
+    private fun readerImages(doc: Document): List<String> {
+        val groups = doc.select("img").groupBy { img ->
+            var p = img.parent()
+            var k = 0
+            while (p != null && p.childrenSize() < 3 && k < 3) { p = p.parent(); k++ }
+            p
+        }
+        val best = groups.filterKeys { it != null }.maxByOrNull { it.value.size }?.value.orEmpty()
+        return best.mapNotNull { imageUrl(it) }.filter { !it.contains("logo", true) && !it.contains("avatar", true) }
+    }
+
+    fun refererFor(url: String) = origin + "/"
+}

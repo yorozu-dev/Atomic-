@@ -25,6 +25,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.yorozu.atomic.ui.Nav
+import dev.yorozu.atomic.ui.Route
 
 @Composable
 fun PluginsScreen() {
@@ -56,8 +58,9 @@ fun PluginsScreen() {
                             Text("${p.type.label} · ${p.mode.name} · v${p.version} · ${p.actions.size} acciones",
                                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        TextButton(onClick = { Nav.push(Route.Browse(p)) }) { Text("Abrir") }
                         TextButton(onClick = { expanded = if (expanded == p.id) null else p.id }) {
-                            Text(if (expanded == p.id) "Ocultar" else "Ver")
+                            Text(if (expanded == p.id) "Ocultar" else "Info")
                         }
                         TextButton(onClick = { PluginRepository.uninstall(p) }) {
                             Text("Quitar", color = MaterialTheme.colorScheme.error)
