@@ -32,6 +32,20 @@ class PluginRunner(val plugin: PluginManifest) {
             .replace("{page}", page.toString())
             .replace("{id}", id)
 
+    /** HTML de una página: OkHttp primero; si hay Cloudflare o la página se arma con JS, WebView invisible. */
+    private suspend fun fetchHtml(url: String, extra: Map<String, String> = emptyMap(), ready: String? = null): String {
+        val body = try {
+            Http.get(url, referer = base, extra = extra)
+        } catch (e: java.io.IOException) {
+            val m = e.message.orEmpty()
+            if ("HTTP 403" in m || "HTTP 503" in m || "HTTP 429" in m) return WebFetcher.render(url, ready)
+            throw e
+        }
+        val t = body.trimStart()
+        if (t.startsWith("{") || t.startsWith("[")) return body
+        return if (WebFetcher.needsBrowser(body)) WebFetcher.render(url, ready) else body
+    }
+
     private fun abs(href: String, from: String = base): String =
         runCatching { java.net.URL(java.net.URL(from), href).toString() }.getOrDefault(href)
 
@@ -47,15 +61,19 @@ class PluginRunner(val plugin: PluginManifest) {
     private suspend fun list(e: Endpoint?, query: String = "", page: Int = 1): List<MangaItem> {
         val url = if (e != null) fill(e.urlTemplate, query, page) else base
         val body = try {
-            Http.get(url, referer = base, extra = e?.headers ?: emptyMap())
+            fetchHtml(url, e?.headers ?: emptyMap(), e?.selectors?.get("items"))
         } catch (err: java.io.IOException) {
             // una API que falla (contador, endpoint caducado): se usa la portada en HTML
             if (e == null || url == base || query.isNotEmpty()) throw err
-            return itemsFromHtml(Jsoup.parse(Http.get(base, referer = base), base), emptyMap())
+            return itemsFromHtml(Jsoup.parse(fetchHtml(base), base), emptyMap())
         }
         val trimmed = body.trimStart()
-        return if (trimmed.startsWith("{") || trimmed.startsWith("[")) itemsFromJson(trimmed)
+        val items = if (trimmed.startsWith("{") || trimmed.startsWith("[")) itemsFromJson(trimmed)
         else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap())
+        if (items.isNotEmpty() || trimmed.startsWith("{") || trimmed.startsWith("[")) return items
+        // HTML sin títulos: puede ser una app JS que OkHttp no ve; se renderiza de verdad
+        val rendered = WebFetcher.render(url, e?.selectors?.get("items"))
+        return itemsFromHtml(Jsoup.parse(rendered, url), e?.selectors ?: emptyMap())
     }
 
     private fun itemsFromHtml(doc: Document, selectors: Map<String, String>): List<MangaItem> {
@@ -68,14 +86,23 @@ class PluginRunner(val plugin: PluginManifest) {
         anchors.forEach { a ->
             val href = a.absUrl("href").ifEmpty { abs(a.attr("href")) }.substringBefore('#')
             val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img")
-            val title = listOf(a.attr("title"), img?.attr("alt").orEmpty(), a.text())
-                .map { it.trim() }.firstOrNull { it.length > 1 } ?: return@forEach
+            val heading = a.selectFirst("h1,h2,h3,h4,h5,[class*=title],[class*=name]")?.text().orEmpty()
+            val title = listOf(a.attr("title"), heading, img?.attr("alt").orEmpty(), a.attr("aria-label"), a.text())
+                .map { it.trim() }.firstOrNull { isTitle(it) } ?: return@forEach
             val cover = img?.let { imageUrl(it) }
             val prev = seen[href]
             if (prev == null || (prev.cover == null && cover != null) || prev.title.length < title.length && cover != null)
                 seen[href] = MangaItem(title, href, cover ?: prev?.cover)
         }
         return seen.values.toList()
+    }
+
+    /** Un título real: no vacío, no solo números ("36", "Ep 12", "24 min"), no un rótulo de botón. */
+    private fun isTitle(t: String): Boolean {
+        if (t.length < 2) return false
+        if (Regex("""^[\d\s.,:/#+\-]+$""").matches(t)) return false
+        if (Regex("""^(ep|episode|episodio|cap|chapter|cap[ií]tulo)?\.?\s*\d+(\s*(min|m|eps?))?$""", RegexOption.IGNORE_CASE).matches(t)) return false
+        return true
     }
 
     private fun isDetailLink(href: String): Boolean {
@@ -92,15 +119,29 @@ class PluginRunner(val plugin: PluginManifest) {
     private fun itemsFromJson(body: String): List<MangaItem> {
         val root = JSONTokener(body).nextValue()
         val arr = biggestObjectArray(root) ?: return emptyList()
+        val detailTpl = plugin.actions[Action.DETAILS]?.urlTemplate
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val title = pick(o, "title", "name", "titulo", "nombre") ?: return@mapNotNull null
-            val link = pick(o, "url", "link", "href", "permalink")
-                ?: pick(o, "slug", "id")?.let { s -> (detailPrefix ?: "/manga/") + s }
+            val title = pick(o, *TITLE_KEYS)?.takeIf { isTitle(it) } ?: return@mapNotNull null
+            val id = pick(o, "slug", "anilistId", "anilist_id", "malId", "id")
+            val link = pick(o, "url", "link", "href", "permalink")?.takeIf { !it.matches(Regex("\\d+")) }
+                ?: id?.let { v ->
+                    if (detailTpl != null && "{id}" in detailTpl) fill(detailTpl, id = v)
+                    else if (detailTpl != null && "{slug}" in detailTpl) detailTpl.replace("{slug}", v)
+                    else (detailPrefix ?: "/manga/") + v
+                }
                 ?: return@mapNotNull null
-            val cover = pick(o, "cover", "coverUrl", "cover_url", "thumbnail", "thumb", "image", "poster", "img")
+            val cover = pick(o, *COVER_KEYS)
             MangaItem(title, abs(link, origin + "/"), cover?.let { abs(it, origin + "/") })
         }
+    }
+
+    companion object {
+        private val TITLE_KEYS = arrayOf("title", "name", "titulo", "nombre", "english", "romaji", "userPreferred")
+        private val COVER_KEYS = arrayOf("coverImage", "cover", "coverUrl", "cover_url", "poster", "posterImage",
+            "thumbnail", "thumb", "image", "images", "img", "banner")
+        private val NESTED_KEYS = arrayOf("english", "userPreferred", "romaji", "en", "es", "default",
+            "extraLarge", "large", "medium", "original", "url", "src", "jpg", "webp", "image_url", "native")
     }
 
     private fun pick(o: JSONObject, vararg keys: String): String? {
@@ -109,7 +150,10 @@ class PluginRunner(val plugin: PluginManifest) {
             when (v) {
                 is String -> if (v.isNotBlank()) return v
                 is Number -> return v.toString()
-                is JSONObject -> pick(v, "url", "src", "large", "medium", "original", "en", "es")?.let { return it }
+                is JSONObject -> pick(v, *NESTED_KEYS)?.let { return it }
+                is JSONArray -> (0 until v.length()).firstNotNullOfOrNull { i ->
+                    when (val x = v.opt(i)) { is String -> x.takeIf { it.isNotBlank() }; is JSONObject -> pick(x, *NESTED_KEYS); else -> null }
+                }?.let { return it }
             }
         }
         return null
@@ -120,7 +164,10 @@ class PluginRunner(val plugin: PluginManifest) {
         fun walk(x: Any?) {
             when (x) {
                 is JSONArray -> {
-                    if (x.length() > 0 && x.opt(0) is JSONObject && x.length() > (best?.length() ?: 0)) best = x
+                    val first = x.opt(0) as? JSONObject
+                    val titled = first != null && TITLE_KEYS.any { first.has(it) }
+                    val bestTitled = (best?.opt(0) as? JSONObject)?.let { b -> TITLE_KEYS.any { b.has(it) } } == true
+                    if (first != null && (titled && !bestTitled || titled == bestTitled && x.length() > (best?.length() ?: 0))) best = x
                     for (i in 0 until x.length()) walk(x.opt(i))
                 }
                 is JSONObject -> x.keys().forEach { walk(x.opt(it)) }
@@ -132,7 +179,7 @@ class PluginRunner(val plugin: PluginManifest) {
 
     // ------------------------------------------------------------ ficha
     suspend fun details(item: MangaItem): MangaDetails {
-        val html = Http.get(item.url, referer = base)
+        val html = fetchHtml(item.url, ready = plugin.actions[Action.CHAPTERS]?.selectors?.get("chapters")?.takeIf { it != "@self" })
         val doc = Jsoup.parse(html, item.url)
         val dSel = plugin.actions[Action.DETAILS]?.selectors ?: emptyMap()
         val title = doc.selectFirst(dSel["title"] ?: "h1")?.text()?.takeIf { it.isNotBlank() } ?: item.title
@@ -167,7 +214,7 @@ class PluginRunner(val plugin: PluginManifest) {
                 pSel["pages.start"]?.toIntOrNull() ?: 1)
             if (fromPattern.isNotEmpty()) return fromPattern
         }
-        val html = Http.get(chapter.url, referer = base)
+        val html = fetchHtml(chapter.url)
         val doc = Jsoup.parse(html, chapter.url)
         val sel = plugin.actions[Action.PAGES]?.selectors?.get("pages")
         val fromSel = sel?.let { s -> doc.select(s).mapNotNull { imageUrl(it) } }.orEmpty()
@@ -180,7 +227,15 @@ class PluginRunner(val plugin: PluginManifest) {
      */
     private suspend fun pagesFromPattern(pattern: String, chapterUrl: String, pad: Int, start: Int): List<String> {
         val segs = Uri.parse(chapterUrl).pathSegments.filter { it.isNotBlank() }
-        val slug = segs.lastOrNull() ?: return emptyList()
+        // la carpeta real del título se busca en su propia página (portada o primera imagen),
+        // porque no siempre coincide con el slug de la URL
+        val prefix = pattern.substringBefore("{slug}")
+        val fromHtml = if ("{slug}" in pattern) runCatching {
+            val html = fetchHtml(chapterUrl)
+            Regex(Regex.escape(prefix) + "([^/\"'?#\\s]+)/").findAll(html.replace("\\/", "/"))
+                .map { it.groupValues[1] }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+        }.getOrNull() else null
+        val slug = fromHtml ?: segs.lastOrNull() ?: return emptyList()
         val parent = segs.dropLast(1).lastOrNull().orEmpty()
         val out = mutableListOf<String>()
         var n = start
@@ -202,7 +257,7 @@ class PluginRunner(val plugin: PluginManifest) {
 
     // ------------------------------------------------------------ novelas
     suspend fun text(chapter: Chapter): List<String> {
-        val html = Http.get(chapter.url, referer = base)
+        val html = fetchHtml(chapter.url)
         val doc = Jsoup.parse(html, chapter.url)
         val sel = plugin.actions[Action.PAGES]?.selectors?.get("text")
         val fromSel = sel?.let { s -> doc.select(s).map { it.text().trim() } }.orEmpty().filter { it.isNotEmpty() }

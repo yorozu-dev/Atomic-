@@ -243,16 +243,19 @@ object SiteAnalyzer {
         val best = cands.filter { dirSlug(it) in slugs }.maxByOrNull { it.nums.size }
             ?: cands.maxBy { it.nums.size }.takeIf { it.nums.size >= 5 } ?: return null
         val slug = dirSlug(best)
-        val bySlug = slug in slugs
-        val dirTpl = if (bySlug) best.dir.trimEnd('/').substringBeforeLast('/') + "/{slug}/" else best.dir
+        val bySlug = slug in slugs || slugs.any { it.length > 5 && (slug in it || it in slug) }
+        // la carpeta con nombre de título se vuelve variable: cada título tiene la suya
+        val looksLikeSlug = Regex("""[a-z]""", RegexOption.IGNORE_CASE).containsMatchIn(slug) && slug.length >= 4 &&
+            !Regex("""^(uploads?|images?|img|wp-content|files|media|\d{4})$""", RegexOption.IGNORE_CASE).matches(slug)
+        val dirTpl = if (bySlug || looksLikeSlug) best.dir.trimEnd('/').substringBeforeLast('/') + "/{slug}/" else best.dir
         val widths = best.nums.map { it.length }.distinct()
         val pad = if (widths.size == 1 && best.nums.any { it.startsWith("0") }) widths.first() else 0
         val start = best.nums.minOf { it.toInt() }.coerceAtMost(1)
         val pattern = dirTpl + best.prefix + "{n}." + best.ext
         return DetectedEndpoint(setOf(Action.PAGES), "GET", pattern, best.sample, false, null,
             mapOf("pages.pattern" to pattern, "pages.pad" to pad.toString(), "pages.start" to start.toString()),
-            if (bySlug) "Páginas por patrón: la carpeta es el slug del título + número (${best.nums.size} vistas)"
-            else "Páginas por patrón fijo (no coincide con un título visitado)")
+            if ("{slug}" in dirTpl) "Imágenes del lector: cada título usa su carpeta {slug} + número; el plugin lee la carpeta en la ficha"
+            else "Imágenes del lector con patrón fijo")
     }
 
     /** Roles de una página según lo que contiene. Una página puede ser info + lector a la vez. */

@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
         PluginRepository.init(applicationContext)
         LibraryRepository.init(applicationContext)
         Http.init(applicationContext)
+        dev.yorozu.atomic.loader.WebFetcher.init(applicationContext)
         setContent { AtomicTheme { AtomicApp() } }
     }
 }
