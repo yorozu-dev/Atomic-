@@ -27,12 +27,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import dev.yorozu.atomic.transformer.TransformerScreen
+import dev.yorozu.atomic.plugin.PluginRepository
+import dev.yorozu.atomic.plugin.PluginsScreen
 import dev.yorozu.atomic.ui.theme.AtomicTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        PluginRepository.init(applicationContext)
         setContent { AtomicTheme { AtomicApp() } }
     }
 }
@@ -72,7 +75,7 @@ fun AtomicApp() {
             when (selected) {
                 1 -> TransformerScreen()
                 0 -> Placeholder("Tu biblioteca aparecerá aquí")
-                else -> Placeholder("Los plugins instalados aparecerán aquí")
+                else -> PluginsScreen()
             }
         }
     }

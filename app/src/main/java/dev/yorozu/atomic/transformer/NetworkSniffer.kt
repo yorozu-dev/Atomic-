@@ -3,6 +3,8 @@ package dev.yorozu.atomic.transformer
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.CookieManager
+import android.os.Message
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -24,12 +26,35 @@ class NetworkSniffer(private val webView: WebView) {
     val events: SharedFlow<Captured> = _events
 
     var onPageStarted: ((String) -> Unit)? = null
+    /** Se llama cuando se bloquea una redirección a otro sitio o un popup. */
+    var onBlockedNavigation: ((String) -> Unit)? = null
+
+    /** Sitio objetivo (host del plugin). Navegaciones fuera de él se bloquean. */
+    @Volatile var siteHost: String = ""
+    /** Sitios que el usuario permitió explícitamente. */
+    val allowedSites = mutableSetOf<String>()
+    @Volatile var blockedAds = 0
+        private set
+
+    private fun allowedMainFrame(url: String): Boolean {
+        if (siteHost.isEmpty()) return true
+        return Domains.sameSite(url, siteHost) || Domains.site(url) in allowedSites
+    }
 
     @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
     fun attach() {
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
         webView.settings.mediaPlaybackRequiresUserGesture = false
+        // Popups: se aceptan como "ventanas" pero nunca se abren
+        webView.settings.setSupportMultipleWindows(true)
+        webView.settings.javaScriptCanOpenWindowsAutomatically = false
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                onBlockedNavigation?.invoke("popup")
+                return false
+            }
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
@@ -37,6 +62,11 @@ class NetworkSniffer(private val webView: WebView) {
             override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
                 val url = req.url.toString()
                 if (url.startsWith("data:") || url.startsWith("blob:")) return null
+                // Anuncios y rastreadores: se bloquean y no se registran
+                if (Domains.isAd(url) && !Domains.sameSite(url, siteHost)) {
+                    blockedAds++
+                    return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                }
                 val accept = req.requestHeaders["Accept"]
                 val hint = if (req.isForMainFrame) "document" else null
                 _events.tryEmit(
@@ -52,7 +82,32 @@ class NetworkSniffer(private val webView: WebView) {
                 return null // el WebView sigue cargando normal
             }
 
+            override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                val url = req.url.toString()
+                val scheme = req.url.scheme?.lowercase()
+                // intent://, market://, etc. nunca
+                if (scheme != "http" && scheme != "https") {
+                    onBlockedNavigation?.invoke(url); return true
+                }
+                if (!req.isForMainFrame) return false
+                if (!allowedMainFrame(url)) {
+                    // redirección tramposa: se bloquea y se aprende el dominio
+                    if (!req.hasGesture() || Domains.isAd(url)) Domains.learned += Domains.site(url)
+                    onBlockedNavigation?.invoke(url)
+                    return true
+                }
+                return false
+            }
+
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                // Redirecciones de servidor (3xx) no pasan por shouldOverrideUrlLoading
+                if (!allowedMainFrame(url)) {
+                    view.stopLoading()
+                    Domains.learned += Domains.site(url)
+                    onBlockedNavigation?.invoke(url)
+                    if (view.canGoBack()) view.goBack()
+                    return
+                }
                 onPageStarted?.invoke(url)
             }
         }
@@ -83,12 +138,28 @@ class NetworkSniffer(private val webView: WebView) {
         }
     }
 
+    /** Retrocede saltando entradas del historial de otros sitios. Devuelve false si no hay a dónde ir. */
+    fun goBackSafely(): Boolean {
+        val list = webView.copyBackForwardList()
+        var i = list.currentIndex - 1
+        while (i >= 0) {
+            val u = list.getItemAtIndex(i)?.url.orEmpty()
+            if (u.startsWith("http") && allowedMainFrame(u)) {
+                webView.goBackOrForward(i - list.currentIndex)
+                return true
+            }
+            i--
+        }
+        return false
+    }
+
     fun cookiesFor(url: String): String? = CookieManager.getInstance().getCookie(url)
 
     companion object {
         private val HOOK_JS = """
 (() => {
   if (window.__atomic) return; window.__atomic = true;
+  try { window.open = function () { return null; }; } catch (e) {}
   const send = o => { try { atomicSniffer.postMessage(JSON.stringify(o)); } catch (e) {} };
   const abs = u => { try { return new URL(u, location.href).href; } catch (e) { return String(u); } };
 
