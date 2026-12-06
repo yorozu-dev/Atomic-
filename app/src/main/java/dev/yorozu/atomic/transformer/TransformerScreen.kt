@@ -52,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.yorozu.atomic.plugin.PluginRepository
+import dev.yorozu.atomic.log.AppLog
+import androidx.compose.foundation.clickable
 
 @Composable
 fun TransformerScreen() {
@@ -61,6 +63,7 @@ fun TransformerScreen() {
     var onlySite by remember { mutableStateOf(true) }
     var report by remember { mutableStateOf<AnalysisReport?>(null) }
     var blocked by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf<EditTarget?>(null) }
     val captured = ss.captured
     val input = ss.input
     val loadedUrl = ss.loadedUrl
@@ -78,6 +81,7 @@ fun TransformerScreen() {
         ss.siteHost = newHost
         ss.sniffer?.siteHost = newHost
         ss.loadedUrl = url
+        AppLog.i("Transformador", "Abrir $url")
         ss.webView?.loadUrl(url)
     }
 
@@ -177,7 +181,15 @@ fun TransformerScreen() {
             items(visible) { c ->
                 Column(
                     Modifier.fillMaxWidth().padding(vertical = 3.dp)
-                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)).padding(8.dp)
+                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                        .clickable {
+                            // tocar una petición permite decirle al analizador qué es
+                            val tpl = if (c.kind == Kind.IMAGE) SiteAnalyzer.imageGroup(c.url) else SiteAnalyzer.template(c.url)
+                            val known = LearnedRules.forSite(siteHost, c.method, tpl)
+                            editing = EditTarget(c.method, tpl, c.url,
+                                known?.actions ?: setOfNotNull(SiteAnalyzer.detectAction(c.url)), c.kind == Kind.API_JSON)
+                        }
+                        .padding(8.dp)
                 ) {
                     Text("${c.kind.name} · ${c.method} · ${c.source}${if (c.mainFrame) "" else " · iframe"}${if (c.count > 1) " · ×${c.count}" else ""}",
                         fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
@@ -187,6 +199,8 @@ fun TransformerScreen() {
             }
         }
 
+        Text("Toca una petición o un endpoint del análisis para corregir qué hace.", fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(
             onClick = { report = SiteAnalyzer.analyze(siteHost, captured.toList(), ss.profiles.toList()) },
             enabled = captured.isNotEmpty(), shape = RoundedCornerShape(12.dp),
@@ -201,6 +215,7 @@ fun TransformerScreen() {
                 Button(enabled = r.installable, onClick = {
                     val p = PluginRepository.buildFrom(r, loadedUrl ?: "https://${r.host}")
                     PluginRepository.install(p)
+                    AppLog.i("Transformador", "Plugin ${p.name} instalado: " + p.actions.entries.joinToString(" | ") { (a, e) -> "${a.name} ${e.method} ${e.urlTemplate}" })
                     Toast.makeText(context, "Plugin ${p.name} instalado con ${p.actions.size} acciones", Toast.LENGTH_SHORT).show()
                     report = null
                 }) { Text("Instalar plugin") }
@@ -211,13 +226,17 @@ fun TransformerScreen() {
                 LazyColumn {
                     item { Text("Endpoints del sitio: ${r.endpoints.size}", fontWeight = FontWeight.SemiBold) }
                     items(r.endpoints) { e ->
+                        Column(Modifier.fillMaxWidth().clickable { editing = EditTarget(e.method, e.match, e.sample, e.actions, true) }.padding(vertical = 2.dp)) {
                         Text("${e.actions.joinToString(" + ") { it.name }.ifEmpty { "?" }} · ${e.method}", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
                         Text(e.template, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        e.note?.let { Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        }
                     }
                     if (r.pages.isNotEmpty()) {
                         item { Text("Páginas del sitio: ${r.pages.size}", fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(top = 6.dp)) }
                         items(r.pages) { e ->
+                            Column(Modifier.fillMaxWidth().clickable { editing = EditTarget(e.method, e.match, e.sample, e.actions, false) }.padding(vertical = 2.dp)) {
                             Text("${e.actions.joinToString(" + ") { it.name }.ifEmpty { "?" }} · GET", fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.primary)
                             Text(e.template, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
@@ -225,6 +244,7 @@ fun TransformerScreen() {
                             e.selectors.forEach { (k, v) ->
                                 Text("  $k: $v", fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
                             }
                         }
                     }
@@ -243,5 +263,13 @@ fun TransformerScreen() {
                 }
             }
         )
+    }
+
+    editing?.let { t ->
+        EndpointEditor(siteHost, t, onDismiss = { editing = null }, onSaved = {
+            editing = null
+            Toast.makeText(context, "Aprendido", Toast.LENGTH_SHORT).show()
+            if (report != null) report = SiteAnalyzer.analyze(siteHost, captured.toList(), ss.profiles.toList())
+        })
     }
 }

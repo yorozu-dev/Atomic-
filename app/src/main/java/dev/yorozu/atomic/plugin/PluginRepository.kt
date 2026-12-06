@@ -8,6 +8,7 @@ import dev.yorozu.atomic.transformer.SiteType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import dev.yorozu.atomic.log.AppLog
 
 /** Guarda los plugins como JSON en el almacenamiento privado de la app. */
 object PluginRepository {
@@ -18,6 +19,7 @@ object PluginRepository {
         if (dir != null) return
         dir = File(context.filesDir, "plugins").apply { mkdirs() }
         installed.clear()
+        AppLog.d("Plugins", "Cargando plugins de ${dir!!.path}")
         dir!!.listFiles { f -> f.extension == "json" }?.forEach { f ->
             runCatching { fromJson(JSONObject(f.readText())) }.getOrNull()?.let { installed += it }
         }
@@ -27,7 +29,8 @@ object PluginRepository {
         val site = Domains.site(report.host)
         val actions = LinkedHashMap<PluginManifest.Action, Endpoint>()
         // APIs primero; páginas HTML rellenan lo que falte
-        (report.endpoints + report.pages).forEach { e ->
+        // lo corregido por el usuario va primero para que no lo tape una deducción
+        (report.endpoints + report.pages).sortedBy { if (it.note?.startsWith("Corregido") == true || it.note == "Añadido por ti") 0 else 1 }.forEach { e ->
             e.actions.forEach { a ->
                 if (a !in actions) {
                     val sel = e.selectors.filterKeys { k ->
@@ -67,6 +70,7 @@ object PluginRepository {
     }
 
     fun uninstall(p: PluginManifest) {
+        AppLog.i("Plugins", "Desinstalado ${p.name}")
         File(dir, "${p.id}.json").delete()
         installed.removeAll { it.id == p.id }
     }

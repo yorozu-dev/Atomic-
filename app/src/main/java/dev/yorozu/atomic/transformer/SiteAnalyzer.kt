@@ -1,5 +1,6 @@
 package dev.yorozu.atomic.transformer
 
+import dev.yorozu.atomic.log.AppLog
 import dev.yorozu.atomic.plugin.PluginManifest.Action
 
 enum class SiteType(val label: String) {
@@ -15,7 +16,8 @@ data class DetectedEndpoint(
     val isJson: Boolean,
     val bodyPreview: String?,
     val selectors: Map<String, String> = emptyMap(),
-    val note: String? = null
+    val note: String? = null,
+    val match: String = template   // plantilla original del analizador (para reconocer correcciones)
 ) {
     val action: Action? get() = actions.firstOrNull()
 }
@@ -44,12 +46,12 @@ object SiteAnalyzer {
 
     private val actionRules: List<Pair<Action, Regex>> = listOf(
         Action.SEARCH to Regex("""search|buscar|busqueda|[?&](q|query|keyword|s)=""", RegexOption.IGNORE_CASE),
-        Action.VIDEO_SOURCES to Regex("""m3u8|/source|/sources|/player|/embed|/stream|/video|/servers?""", RegexOption.IGNORE_CASE),
+        Action.VIDEO_SOURCES to Regex("""m3u8|/source|/sources|/player|/embed|/stream|/video|/servers?|/watch/|/ver/""", RegexOption.IGNORE_CASE),
         Action.PAGES to Regex("""/pages?|/images|/reader|/read/|/leer""", RegexOption.IGNORE_CASE),
         Action.EPISODES to Regex("""episod""", RegexOption.IGNORE_CASE),
         Action.CHAPTERS to Regex("""chapter|capitulo|/chap""", RegexOption.IGNORE_CASE),
         Action.POPULAR to Regex("""popular|trending|top|ranking""", RegexOption.IGNORE_CASE),
-        Action.LATEST to Regex("""latest|recent|nuevo|new|updates|ultimos""", RegexOption.IGNORE_CASE),
+        Action.LATEST to Regex("""latest|recent|nuevo|new|updates|ultimos|schedule|horario|calendar|airing""", RegexOption.IGNORE_CASE),
         Action.DETAILS to Regex("""/manga/|/anime/|/series/|/title/|/comic/|/novel/|/detail|/info|/obra""", RegexOption.IGNORE_CASE),
         Action.LOGIN to Regex("""login|signin|auth|session""", RegexOption.IGNORE_CASE),
         Action.LIBRARY_SYNC to Regex("""bookmark|favorit|library|biblioteca|follow|history""", RegexOption.IGNORE_CASE)
@@ -69,17 +71,25 @@ object SiteAnalyzer {
         return m.groupValues[1] + m.groupValues[2] + "{n}." + m.groupValues[4]
     }
 
-    fun detectAction(url: String): Action? = actionRules.firstOrNull { it.second.containsMatchIn(url) }?.first
+    /** Acción por la URL: primero lo que el usuario enseñó, luego las reglas fijas por palabra. */
+    fun detectAction(url: String): Action? =
+        LearnedRules.keywordAction(url)?.firstOrNull() ?: actionRules.firstOrNull { it.second.containsMatchIn(url) }?.first
 
     /** Normaliza la URL para usarla como plantilla. */
     fun template(url: String): String {
         val searchParam = Regex("""([?&](?:q|query|keyword|s|search)=)[^&]*""", RegexOption.IGNORE_CASE)
         val pageParam = Regex("""([?&]page=)\d+""", RegexOption.IGNORE_CASE)
+        val epParam = Regex("""([?&](?:ep|episode|episodio|e)=)\d+""", RegexOption.IGNORE_CASE)
         return url
             .replace(searchParam, "$1{query}")
             .replace(pageParam, "$1{page}")
+            .replace(epParam, "$1{ep}")
             .replace(Regex("""/\d+(?=/|\?|$)"""), "/{id}")
             .replace(Regex("""/[0-9a-f]{16,}(?=/|\?|$)""", RegexOption.IGNORE_CASE), "/{id}")
+            // ids opacos de letras y números (miruro: /info/XD8XPqao7ASRqQ.../titulo)
+            .replace(Regex("""/(?=[A-Za-z0-9_-]{16,}(?:/|\?|$))(?=[^/?]*\d)(?=[^/?]*[A-Z])[A-Za-z0-9_-]{16,}(?=/|\?|$)"""), "/{id}")
+            // el título legible que va después de un id: /{id}/kimetsu-no-yaiba -> /{id}/{slug}
+            .replace(Regex("""/\{id\}/[a-z0-9]+(?:-[a-z0-9]+)+(?=/|\?|$)"""), "/{id}/{slug}")
     }
 
     fun analyze(host: String, items: List<Captured>, profiles: List<PageProfile> = emptyList()): AnalysisReport {
@@ -88,7 +98,7 @@ object SiteAnalyzer {
         val counts = clean.groupingBy { it.kind }.eachCount()
 
         // APIs: solo del sitio (incluye subdominios como api.sitio.com), sin estáticos
-        val endpoints = firstParty
+        val endpoints0 = firstParty
             .filter { it.kind == Kind.API_JSON && !staticExt.containsMatchIn(it.url) && !trackingApi.containsMatchIn(it.url) }
             .sortedByDescending { it.bodyPreview != null }
             .distinctBy { it.method + template(it.url) }
@@ -129,7 +139,25 @@ object SiteAnalyzer {
                 )
             }
         } else pages0
-        val pages = (listOfNotNull(imagePattern) + pages1).take(40)
+        val pages2 = (listOfNotNull(imagePattern) + pages1).take(40)
+
+        // lo que el usuario corrigió a mano pesa más que cualquier deducción
+        val siteRules = LearnedRules.siteRules(host)
+        val used = HashSet<LearnedRules.Rule>()
+        fun applyRules(list: List<DetectedEndpoint>): List<DetectedEndpoint> = list.mapNotNull { e ->
+            val r = LearnedRules.forSite(host, e.method, e.template) ?: return@mapNotNull e
+            used += r
+            if (r.ignore) null
+            else e.copy(actions = r.actions, template = r.template ?: e.template, match = r.match, note = "Corregido por ti" + (e.note?.let { " · $it" } ?: ""))
+        }
+        // reglas que no encajaron con nada visto ahora (ej. una petición que asignaste desde la lista)
+        fun extra(api: Boolean) = siteRules.filter { it !in used && !it.ignore && it.api == api && it.actions.isNotEmpty() }.map { r ->
+            DetectedEndpoint(r.actions, r.method, r.template ?: r.match, r.match, api, null, emptyMap(), "Añadido por ti", r.match)
+        }
+        val e1 = applyRules(endpoints0)
+        val p1 = applyRules(pages2)
+        val endpoints = (e1 + extra(true)).distinctBy { it.method + it.template }
+        val pages = (p1 + extra(false)).distinctBy { it.method + it.template }
         val readerProfiles = siteProfiles.values.filter { isReader(it) }
         val avgTall = readerProfiles.map { it.tallRatio }.average().takeIf { !it.isNaN() } ?: 0.0
 
@@ -182,6 +210,12 @@ object SiteAnalyzer {
         if (videos.isNotEmpty() || images >= 5) score += 15
         score -= missing.size * 4
 
+        AppLog.i("Analizador", "Análisis de $host: ${type.label}, viabilidad ${score.coerceIn(0, 100)}%, " +
+            "${items.size} grupos, ${profiles.size} perfiles, ${used.size} reglas tuyas aplicadas")
+        (endpoints.map { "API" to it } + pages.map { "HTML" to it }).forEach { (k, e) ->
+            AppLog.d("Analizador", "$k ${e.actions.joinToString("+").ifEmpty { "?" }} ${e.method} ${e.template}" + (e.note?.let { " · $it" } ?: ""))
+        }
+        missing.forEach { AppLog.d("Analizador", "Falta: $it") }
         return AnalysisReport(host, type, score.coerceIn(0, 100), counts, endpoints, pages,
             videos.take(20), iframes.take(20), missing, inlineReader)
     }

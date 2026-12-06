@@ -51,7 +51,7 @@ fun BrowseScreen(plugin: PluginManifest) {
         loading = true; error = null
         items = runCatching {
             when (mode) { 0 -> runner.popular(); 1 -> runner.latest(); else -> runner.search(submitted) }
-        }.onFailure { error = it.message ?: "Error" }.getOrDefault(emptyList())
+        }.onFailure { error = it.message ?: "Error"; dev.yorozu.atomic.log.AppLog.e("Explorar", "Error", it) }.getOrDefault(emptyList())
         loading = false
     }
 

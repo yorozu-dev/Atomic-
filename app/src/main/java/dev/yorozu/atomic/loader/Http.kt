@@ -6,6 +6,7 @@ import android.webkit.WebSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import dev.yorozu.atomic.log.AppLog
 import okhttp3.Request
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -35,9 +36,20 @@ object Http {
         withContext(Dispatchers.IO) {
             val b = Request.Builder().url(url)
             (headersFor(url, referer) + extra).forEach { (k, v) -> b.header(k, v) }
-            client.newCall(b.build()).execute().use { r ->
-                if (!r.isSuccessful) throw IOException("HTTP ${r.code} en $url")
-                r.body?.string().orEmpty()
+            val t0 = System.currentTimeMillis()
+            try {
+                client.newCall(b.build()).execute().use { r ->
+                    if (!r.isSuccessful) {
+                        AppLog.w("HTTP", "GET $url → ${r.code} en ${System.currentTimeMillis() - t0} ms")
+                        throw IOException("HTTP ${r.code} en $url")
+                    }
+                    r.body?.string().orEmpty().also {
+                        AppLog.d("HTTP", "GET $url → ${r.code} · ${it.length} car. · ${r.header("Content-Type") ?: "?"} · ${System.currentTimeMillis() - t0} ms")
+                    }
+                }
+            } catch (e: IOException) {
+                if (e.message?.startsWith("HTTP ") != true) AppLog.w("HTTP", "GET $url falló de red", e)
+                throw e
             }
         }
 
@@ -50,6 +62,8 @@ object Http {
             client.newCall(b.build()).execute().use { it.code }
         }.getOrDefault(0)
         val c = call(true)
-        if (c in 200..299) true else if (c == 405 || c == 0) call(false) in 200..299 else false
+        val ok = if (c in 200..299) true else if (c == 405 || c == 0) call(false) in 200..299 else false
+        AppLog.d("HTTP", "Existe? $url → $c ${if (ok) "sí" else "no"}")
+        ok
     }
 }

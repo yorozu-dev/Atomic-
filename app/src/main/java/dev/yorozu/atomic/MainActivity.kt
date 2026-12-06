@@ -11,6 +11,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.LibraryBooks
+import androidx.compose.material.icons.outlined.Terminal
+import dev.yorozu.atomic.log.AppLog
+import dev.yorozu.atomic.log.LogScreen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -47,13 +50,21 @@ import dev.yorozu.atomic.ui.theme.AtomicTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(applicationContext)
+        AppLog.i("App", "Actividad creada" + if (savedInstanceState != null) " (restaurada)" else "")
         enableEdgeToEdge()
+        dev.yorozu.atomic.transformer.LearnedRules.init(applicationContext)
         PluginRepository.init(applicationContext)
         LibraryRepository.init(applicationContext)
         Http.init(applicationContext)
         dev.yorozu.atomic.loader.WebFetcher.init(applicationContext)
         setContent { AtomicTheme { AtomicApp() } }
     }
+
+    override fun onStart() { super.onStart(); AppLog.i("App", "En primer plano") }
+    override fun onStop() { super.onStop(); AppLog.i("App", "En segundo plano") }
+    override fun onDestroy() { AppLog.i("App", "Cierre de la app" + if (isFinishing) " (por el usuario)" else " (por el sistema)"); super.onDestroy() }
+    override fun onLowMemory() { super.onLowMemory(); AppLog.w("App", "Memoria baja") }
 }
 
 private data class Tab(val label: String, val icon: ImageVector)
@@ -63,7 +74,8 @@ fun AtomicApp() {
     val tabs = listOf(
         Tab("Biblioteca", Icons.Outlined.LibraryBooks),
         Tab("Transformador", Icons.Outlined.AutoAwesome),
-        Tab("Plugins", Icons.Outlined.Extension)
+        Tab("Plugins", Icons.Outlined.Extension),
+        Tab("Registro", Icons.Outlined.Terminal)
     )
     var selected by rememberSaveable { mutableIntStateOf(0) }
 
@@ -90,7 +102,7 @@ fun AtomicApp() {
                 tabs.forEachIndexed { i, t ->
                     NavigationBarItem(
                         selected = selected == i,
-                        onClick = { selected = i; Nav.stack.clear() },
+                        onClick = { if (selected != i) AppLog.i("Nav", "Pestaña ${t.label}"); selected = i; Nav.stack.clear() },
                         icon = { Icon(t.icon, contentDescription = t.label) },
                         label = { Text(t.label) },
                         colors = NavigationBarItemDefaults.colors(
@@ -110,6 +122,7 @@ fun AtomicApp() {
                 else -> when (selected) {
                     1 -> TransformerScreen()
                     0 -> LibraryScreen()
+                    3 -> LogScreen()
                     else -> PluginsScreen()
                 }
             }

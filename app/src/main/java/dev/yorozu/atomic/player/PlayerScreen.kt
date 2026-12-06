@@ -61,7 +61,9 @@ fun PlayerScreen(plugin: PluginManifest, item: MangaItem, episodes: List<Chapter
     }
 
     LaunchedEffect(episode.url) {
+        dev.yorozu.atomic.log.AppLog.i("Video", "Buscando stream en ${episode.url}")
         val s = VideoExtractor.extract(context, episode.url)
+        dev.yorozu.atomic.log.AppLog.i("Video", if (s == null) "Sin stream en ${episode.url}" else "Stream ${if (s.isHls) "HLS" else "archivo"}: ${s.url} (referer ${s.referer})")
         if (s == null) { failed = true; status = "No se encontró un stream reproducible en este episodio." }
         else {
             source = s
@@ -96,6 +98,19 @@ fun PlayerScreen(plugin: PluginManifest, item: MangaItem, episodes: List<Chapter
                             .apply { if (s.isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
                             .build()
                         setMediaItem(mi)
+                        addListener(object : androidx.media3.common.Player.Listener {
+                            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                                dev.yorozu.atomic.log.AppLog.e("Video", "Error del reproductor (${error.errorCodeName}) con ${s.url}", error)
+                            }
+                            override fun onPlaybackStateChanged(state: Int) {
+                                dev.yorozu.atomic.log.AppLog.d("Video", "Estado del reproductor: " + when (state) {
+                                    androidx.media3.common.Player.STATE_BUFFERING -> "cargando"
+                                    androidx.media3.common.Player.STATE_READY -> "listo"
+                                    androidx.media3.common.Player.STATE_ENDED -> "terminado"
+                                    else -> "inactivo"
+                                })
+                            }
+                        })
                         prepare()
                         playWhenReady = true
                     }

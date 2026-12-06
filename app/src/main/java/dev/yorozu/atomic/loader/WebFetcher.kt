@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONTokener
+import dev.yorozu.atomic.log.AppLog
 
 /**
  * Descarga una página con un WebView invisible, para sitios que OkHttp no puede leer:
@@ -49,6 +50,9 @@ object WebFetcher {
     suspend fun render(url: String, ready: String? = null, timeoutMs: Long = 25_000): String = lock.withLock {
         withContext(Dispatchers.Main) {
             val wv = webView()
+            val t0 = System.currentTimeMillis()
+            var sawCf = false
+            AppLog.i("WebFetcher", "Render invisible: $url" + (ready?.let { " (esperando $it)" } ?: ""))
             wv.loadUrl(url)
             var html = ""
             withTimeoutOrNull(timeoutMs) {
@@ -65,7 +69,7 @@ object WebFetcher {
                         })()
                     """.trimIndent())
                     val parts = state.split('|')
-                    if (parts.firstOrNull() == "cf") { stable = 0; continue }
+                    if (parts.firstOrNull() == "cf") { if (!sawCf) AppLog.d("WebFetcher", "Cloudflare: esperando el reto"); sawCf = true; stable = 0; continue }
                     val len = parts.getOrNull(1)?.toIntOrNull() ?: 0
                     // el contenido deja de crecer: la app ya pintó
                     if (parts.getOrNull(2) == "complete" && len > 0 && len == lastLen) stable++ else stable = 0
@@ -74,6 +78,7 @@ object WebFetcher {
                 }
             }
             html = eval(wv, "document.documentElement.outerHTML")
+            AppLog.i("WebFetcher", "Render listo: ${html.length} car. en ${System.currentTimeMillis() - t0} ms" + (if (sawCf) " (pasó Cloudflare)" else ""))
             CookieManager.getInstance().flush()
             html
         }

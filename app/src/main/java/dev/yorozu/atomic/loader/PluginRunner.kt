@@ -6,6 +6,7 @@ import dev.yorozu.atomic.plugin.PluginManifest
 import dev.yorozu.atomic.plugin.PluginManifest.Action
 import dev.yorozu.atomic.transformer.Domains
 import org.json.JSONArray
+import dev.yorozu.atomic.log.AppLog
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.Jsoup
@@ -60,20 +61,34 @@ class PluginRunner(val plugin: PluginManifest) {
 
     private suspend fun list(e: Endpoint?, query: String = "", page: Int = 1): List<MangaItem> {
         val url = if (e != null) fill(e.urlTemplate, query, page) else base
+        AppLog.i("Plugin", "${plugin.name}: listado ${if (query.isNotEmpty()) "búsqueda \"$query\" " else ""}pág $page → $url")
         val body = try {
             fetchHtml(url, e?.headers ?: emptyMap(), e?.selectors?.get("items"))
         } catch (err: java.io.IOException) {
             // una API que falla (contador, endpoint caducado): se usa la portada en HTML
-            if (e == null || url == base || query.isNotEmpty()) throw err
-            return itemsFromHtml(Jsoup.parse(fetchHtml(base), base), emptyMap())
+            if (e == null || url == base || query.isNotEmpty()) { AppLog.e("Plugin", "Listado falló: $url", err); throw err }
+            AppLog.w("Plugin", "El listado $url falló; se usa la portada", err)
+            return itemsFromHtml(Jsoup.parse(fetchHtml(base), base), emptyMap()).also { logItems("portada", it) }
         }
         val trimmed = body.trimStart()
-        val items = if (trimmed.startsWith("{") || trimmed.startsWith("[")) itemsFromJson(trimmed)
+        val isJson = trimmed.startsWith("{") || trimmed.startsWith("[")
+        val items = if (isJson) itemsFromJson(trimmed)
         else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap())
-        if (items.isNotEmpty() || trimmed.startsWith("{") || trimmed.startsWith("[")) return items
+        logItems(if (isJson) "JSON" else "HTML", items)
+        if (items.isNotEmpty()) return items
+        if (isJson) {
+            // JSON sin enlaces utilizables (ej. ids de AniList que el sitio no usa en sus URLs):
+            // se leen los títulos de la portada ya renderizada, con sus enlaces reales
+            AppLog.w("Plugin", "El JSON no trae enlaces a fichas; se renderiza la portada $base")
+            return itemsFromHtml(Jsoup.parse(WebFetcher.render(base), base), emptyMap()).also { logItems("portada renderizada", it) }
+        }
         // HTML sin títulos: puede ser una app JS que OkHttp no ve; se renderiza de verdad
         val rendered = WebFetcher.render(url, e?.selectors?.get("items"))
-        return itemsFromHtml(Jsoup.parse(rendered, url), e?.selectors ?: emptyMap())
+        return itemsFromHtml(Jsoup.parse(rendered, url), e?.selectors ?: emptyMap()).also { logItems("HTML renderizado", it) }
+    }
+
+    private fun logItems(from: String, items: List<MangaItem>) {
+        AppLog.i("Plugin", "${items.size} títulos desde $from" + items.take(3).joinToString("") { "\n    · ${it.title} → ${it.url}" })
     }
 
     private fun itemsFromHtml(doc: Document, selectors: Map<String, String>): List<MangaItem> {
@@ -125,7 +140,8 @@ class PluginRunner(val plugin: PluginManifest) {
             val title = pick(o, *TITLE_KEYS)?.takeIf { isTitle(it) } ?: return@mapNotNull null
             val id = pick(o, "slug", "anilistId", "anilist_id", "malId", "id")
             val link = pick(o, "url", "link", "href", "permalink")?.takeIf { !it.matches(Regex("\\d+")) }
-                ?: id?.let { v ->
+                ?: id?.takeIf { detailTpl == null || !("{id}" in detailTpl && "{slug}" in detailTpl) }?.let { v ->
+                    // /info/{id}/{slug} necesita el id propio del sitio, que el JSON no trae
                     if (detailTpl != null && "{id}" in detailTpl) fill(detailTpl, id = v)
                     else if (detailTpl != null && "{slug}" in detailTpl) detailTpl.replace("{slug}", v)
                     else (detailPrefix ?: "/manga/") + v
@@ -193,6 +209,8 @@ class PluginRunner(val plugin: PluginManifest) {
             else -> emptyList()
         }.ifEmpty { guessChapters(doc, item.url) }.distinctBy { it.url }
 
+        AppLog.i("Plugin", "Ficha \"$title\": ${chapters.size} capítulos" + (if (cSel != null) " (selector $cSel)" else " (deducidos)") +
+            chapters.take(3).joinToString("") { "\n    · ${it.name} → ${it.url}" })
         return MangaDetails(MangaItem(title, item.url, cover), desc, chapters)
     }
 
@@ -212,13 +230,20 @@ class PluginRunner(val plugin: PluginManifest) {
         pSel["pages.pattern"]?.let { pattern ->
             val fromPattern = pagesFromPattern(pattern, chapter.url, pSel["pages.pad"]?.toIntOrNull() ?: 0,
                 pSel["pages.start"]?.toIntOrNull() ?: 1)
-            if (fromPattern.isNotEmpty()) return fromPattern
+            if (fromPattern.isNotEmpty()) {
+                AppLog.i("Plugin", "${fromPattern.size} páginas por patrón para ${chapter.url}: ${fromPattern.first()} … ${fromPattern.last()}")
+                return fromPattern
+            }
+            AppLog.w("Plugin", "El patrón $pattern no dio páginas para ${chapter.url}; se lee el HTML")
         }
         val html = fetchHtml(chapter.url)
         val doc = Jsoup.parse(html, chapter.url)
         val sel = plugin.actions[Action.PAGES]?.selectors?.get("pages")
         val fromSel = sel?.let { s -> doc.select(s).mapNotNull { imageUrl(it) } }.orEmpty()
-        return fromSel.ifEmpty { readerImages(doc) }.distinct()
+        return fromSel.ifEmpty { readerImages(doc) }.distinct().also {
+            AppLog.i("Plugin", "${it.size} páginas desde HTML (${if (fromSel.isNotEmpty()) "selector $sel" else "heurística"}) para ${chapter.url}" +
+                (it.firstOrNull()?.let { f -> ": $f …" } ?: ""))
+        }
     }
 
     /**
@@ -236,6 +261,7 @@ class PluginRunner(val plugin: PluginManifest) {
                 .map { it.groupValues[1] }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
         }.getOrNull() else null
         val slug = fromHtml ?: segs.lastOrNull() ?: return emptyList()
+        AppLog.d("Plugin", "Carpeta del título: $slug (${if (fromHtml != null) "leída de la ficha" else "de la URL"})")
         val parent = segs.dropLast(1).lastOrNull().orEmpty()
         val out = mutableListOf<String>()
         var n = start
@@ -257,6 +283,7 @@ class PluginRunner(val plugin: PluginManifest) {
 
     // ------------------------------------------------------------ novelas
     suspend fun text(chapter: Chapter): List<String> {
+        AppLog.i("Plugin", "Texto de ${chapter.url}")
         val html = fetchHtml(chapter.url)
         val doc = Jsoup.parse(html, chapter.url)
         val sel = plugin.actions[Action.PAGES]?.selectors?.get("text")

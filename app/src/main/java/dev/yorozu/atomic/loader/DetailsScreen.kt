@@ -51,7 +51,7 @@ fun DetailsScreen(plugin: PluginManifest, item: MangaItem) {
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(item.url) {
-        runCatching { runner.details(item) }.onSuccess { details = it }.onFailure { error = it.message ?: "Error" }
+        runCatching { runner.details(item) }.onSuccess { details = it }.onFailure { error = it.message ?: "Error"; dev.yorozu.atomic.log.AppLog.e("Ficha", "Error", it) }
     }
 
     val d = details

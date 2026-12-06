@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.MainScope
+import dev.yorozu.atomic.log.AppLog
 import kotlinx.coroutines.launch
 
 /**
@@ -45,8 +46,8 @@ object TransformerSession {
         val s = NetworkSniffer(wv)
         s.attach()
         s.siteHost = siteHost
-        s.onPageStarted = { url -> if (url.startsWith("http")) input = url }
-        s.onBlockedNavigation = { url -> wv.post { blockedCount++; blockedListener?.invoke(url) } }
+        s.onPageStarted = { url -> if (url.startsWith("http")) { input = url; AppLog.i("Navegador", "Página: $url") } }
+        s.onBlockedNavigation = { url -> AppLog.d("Navegador", "Bloqueado: $url"); wv.post { blockedCount++; blockedListener?.invoke(url) } }
         blockedListener = onBlocked
         scope.launch { s.events.collect { add(it) } }
         scope.launch { s.profiles.collect { addProfile(it) } }
@@ -85,12 +86,14 @@ object TransformerSession {
         val fresh = if (c.kind == Kind.IMAGE) c.copy(samples = listOf(c.url)) else c
         index[k] = fresh
         captured.add(0, fresh)
+        AppLog.d("Captura", "${c.kind.name} ${c.method} ${c.source}${if (c.mainFrame) "" else " iframe"} ${c.url}")
         while (captured.size > MAX_GROUPS) {
             // se descarta primero lo menos útil y más viejo (scripts, luego imágenes sueltas)
             val victim = (0..2).firstNotNullOfOrNull { p ->
                 captured.indices.reversed().firstOrNull { priority(captured[it].kind) == p && captured[it].count == 1 }
                     ?: captured.indices.reversed().firstOrNull { priority(captured[it].kind) == p }
             } ?: captured.lastIndex
+            AppLog.d("Captura", "Límite de ${MAX_GROUPS} grupos: se descarta ${captured[victim].kind.name} ${captured[victim].url}")
             index.remove(key(captured[victim]))
             captured.removeAt(victim)
         }
@@ -103,12 +106,14 @@ object TransformerSession {
             // conserva el perfil más completo (el lector puede cargar con scroll)
             if (p.readerImages + p.chapterLinks + p.cardLinks >= old.readerImages + old.chapterLinks + old.cardLinks) profiles[i] = p
         } else {
+            AppLog.d("Captura", "Perfil ${p.url}: lector=${p.readerImages} img (seq=${p.sequential}, carpeta=${"%.2f".format(p.sameDir)}), capítulos=${p.chapterLinks}, tarjetas=${p.cardLinks}, video=${p.videos}, iframes=${p.iframes}, texto=${p.textLength}")
             profiles += p
             if (profiles.size > 200) profiles.removeAt(0)
         }
     }
 
     fun reset() {
+        AppLog.i("Transformador", "Sitio nuevo: se borra la sesión de captura (${captured.size} grupos)")
         captured.clear(); profiles.clear(); index.clear(); total = 0; blockedCount = 0
     }
 }
