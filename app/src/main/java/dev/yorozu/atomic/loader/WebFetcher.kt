@@ -166,7 +166,7 @@ object WebFetcher {
             }
             val html = eval(wv, "document.documentElement.outerHTML")
             val finalUrl = eval(wv, "location.href")
-            AppLog.i("WebFetcher", "Búsqueda escrita "$query" en $url → $finalUrl ($fresh enlaces nuevos)")
+            AppLog.i("WebFetcher", "Búsqueda escrita \"$query\" en $url → $finalUrl ($fresh enlaces nuevos)")
             html to finalUrl
         }
     }
