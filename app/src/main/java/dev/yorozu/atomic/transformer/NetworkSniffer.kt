@@ -162,7 +162,8 @@ class NetworkSniffer(private val webView: WebView) {
             textSelector = j.optString("textSelector").ifEmpty { null },
             readerModes = j.optBoolean("readerModes"),
             cardLinks = j.optInt("cardLinks"),
-            cardSelector = j.optString("cardSelector").ifEmpty { null }
+            cardSelector = j.optString("cardSelector").ifEmpty { null },
+            sameDir = j.optDouble("sameDir", 0.0)
         )
     }.getOrNull()
 
@@ -284,6 +285,9 @@ class NetworkSniffer(private val webView: WebView) {
       const nums = srcs.map(s => { const m = s.split('?')[0].match(/(\d+)\.(?:jpe?g|png|webp|avif|gif)$/i); return m ? parseInt(m[1], 10) : null; }).filter(n => n !== null);
       let seq = nums.length >= 3;
       for (let k = 1; k < nums.length && seq; k++) if (nums[k] < nums[k - 1]) seq = false;
+      const dirs = new Map();
+      srcs.forEach(s => { const d = s.split('?')[0].replace(/[^/]*$/, ''); dirs.set(d, (dirs.get(d) || 0) + 1); });
+      const sameDir = srcs.length ? Math.max(...dirs.values()) / srcs.length : 0;
       const ratios = bestList.map(i => { const w = i.naturalWidth || 1, h = i.naturalHeight || 0; return h / w; }).filter(r => r > 0);
       const tall = ratios.length ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0;
 
@@ -326,7 +330,7 @@ class NetworkSniffer(private val webView: WebView) {
         iframes: bigIframes,
         cardLinks: cardHrefs.size, cardSelector: cardEl ? sel(cardEl) + ' a[href]:has(img)' : '',
         textLength: textLen, textSelector: textEl ? sel(textEl) + ' > p' : '',
-        readerModes: modes
+        readerModes: modes, sameDir: Math.round(sameDir * 100) / 100
       });
     } catch (e) {}
   };

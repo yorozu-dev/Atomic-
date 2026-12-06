@@ -13,7 +13,9 @@ data class Captured(
     val headers: Map<String, String> = emptyMap(),
     val contentType: String? = null,
     val bodyPreview: String? = null, // primeros KB de respuestas JSON
-    val time: Long = System.currentTimeMillis()
+    val time: Long = System.currentTimeMillis(),
+    val count: Int = 1,              // veces vista (peticiones iguales se agrupan)
+    val samples: List<String> = emptyList() // URLs reales del grupo (imágenes numeradas de un lector)
 )
 
 object Classifier {
@@ -53,5 +55,6 @@ data class PageProfile(
     val textSelector: String?,
     val readerModes: Boolean,       // botones de modo paginado / cascada detectados
     val cardLinks: Int = 0,         // tarjetas con portada que llevan a otras páginas
-    val cardSelector: String? = null
+    val cardSelector: String? = null,
+    val sameDir: Double = 0.0       // fracción de imágenes del lector en la misma carpeta
 )

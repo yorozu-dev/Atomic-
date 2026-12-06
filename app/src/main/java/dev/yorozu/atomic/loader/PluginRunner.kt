@@ -24,7 +24,7 @@ class PluginRunner(val plugin: PluginManifest) {
 
     /** Prefijo de las páginas de detalle (ej. "/series/"), sacado de la plantilla DETAILS. */
     private val detailPrefix: String? = plugin.actions[Action.DETAILS]?.urlTemplate?.let { t ->
-        Uri.parse(t).pathSegments.firstOrNull()?.let { "/$it/" }
+        Uri.parse(t).pathSegments.firstOrNull()?.takeIf { '{' !in it }?.let { "/$it/" }
     }
 
     private fun fill(template: String, query: String = "", page: Int = 1, id: String = ""): String =
@@ -46,7 +46,13 @@ class PluginRunner(val plugin: PluginManifest) {
 
     private suspend fun list(e: Endpoint?, query: String = "", page: Int = 1): List<MangaItem> {
         val url = if (e != null) fill(e.urlTemplate, query, page) else base
-        val body = Http.get(url, referer = base, extra = e?.headers ?: emptyMap())
+        val body = try {
+            Http.get(url, referer = base, extra = e?.headers ?: emptyMap())
+        } catch (err: java.io.IOException) {
+            // una API que falla (contador, endpoint caducado): se usa la portada en HTML
+            if (e == null || url == base || query.isNotEmpty()) throw err
+            return itemsFromHtml(Jsoup.parse(Http.get(base, referer = base), base), emptyMap())
+        }
         val trimmed = body.trimStart()
         return if (trimmed.startsWith("{") || trimmed.startsWith("[")) itemsFromJson(trimmed)
         else itemsFromHtml(Jsoup.parse(body, url), e?.selectors ?: emptyMap())
@@ -155,11 +161,43 @@ class PluginRunner(val plugin: PluginManifest) {
 
     // ------------------------------------------------------------ páginas
     suspend fun pages(chapter: Chapter): List<String> {
+        val pSel = plugin.actions[Action.PAGES]?.selectors ?: emptyMap()
+        pSel["pages.pattern"]?.let { pattern ->
+            val fromPattern = pagesFromPattern(pattern, chapter.url, pSel["pages.pad"]?.toIntOrNull() ?: 0,
+                pSel["pages.start"]?.toIntOrNull() ?: 1)
+            if (fromPattern.isNotEmpty()) return fromPattern
+        }
         val html = Http.get(chapter.url, referer = base)
         val doc = Jsoup.parse(html, chapter.url)
         val sel = plugin.actions[Action.PAGES]?.selectors?.get("pages")
         val fromSel = sel?.let { s -> doc.select(s).mapNotNull { imageUrl(it) } }.orEmpty()
         return fromSel.ifEmpty { readerImages(doc) }.distinct()
+    }
+
+    /**
+     * Páginas por patrón de URL (ej. .../mangas/{slug}/{n}.jpg): el slug sale de la URL del
+     * capítulo/título y se prueba 01, 02, 03... hasta que el servidor responda error.
+     */
+    private suspend fun pagesFromPattern(pattern: String, chapterUrl: String, pad: Int, start: Int): List<String> {
+        val segs = Uri.parse(chapterUrl).pathSegments.filter { it.isNotBlank() }
+        val slug = segs.lastOrNull() ?: return emptyList()
+        val parent = segs.dropLast(1).lastOrNull().orEmpty()
+        val out = mutableListOf<String>()
+        var n = start
+        var misses = 0
+        while (out.size < 500) {
+            val num = n.toString().padStart(pad, '0')
+            val url = pattern.replace("{slug}", slug).replace("{parent}", parent).replace("{n}", num)
+            if (Http.exists(url, referer = origin + "/")) { out += url; misses = 0 }
+            else if (out.isEmpty() && n == start && start == 1 && misses == 0) { misses++ } // puede empezar en 00 o 02
+            else break
+            n++
+        }
+        if (out.isEmpty() && start == 1) {
+            val zero = pattern.replace("{slug}", slug).replace("{parent}", parent).replace("{n}", "0".padStart(pad, '0'))
+            if (Http.exists(zero, referer = origin + "/")) return pagesFromPattern(pattern, chapterUrl, pad, 0)
+        }
+        return out
     }
 
     // ------------------------------------------------------------ novelas

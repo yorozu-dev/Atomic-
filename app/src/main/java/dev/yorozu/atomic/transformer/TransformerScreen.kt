@@ -56,59 +56,38 @@ import dev.yorozu.atomic.plugin.PluginRepository
 @Composable
 fun TransformerScreen() {
     val context = LocalContext.current
-    var input by remember { mutableStateOf("https://") }
-    var loadedUrl by remember { mutableStateOf<String?>(null) }
-    var siteHost by remember { mutableStateOf("") }
+    val ss = TransformerSession
     var filter by remember { mutableStateOf<Kind?>(null) }
     var onlySite by remember { mutableStateOf(true) }
     var report by remember { mutableStateOf<AnalysisReport?>(null) }
     var blocked by remember { mutableStateOf<String?>(null) }
-    var blockedCount by remember { mutableIntStateOf(0) }
-    val captured = remember { mutableStateListOf<Captured>() }
-    val profiles = remember { mutableStateListOf<PageProfile>() }
-    var webView by remember { mutableStateOf<WebView?>(null) }
-    var sniffer by remember { mutableStateOf<NetworkSniffer?>(null) }
-
-    LaunchedEffect(sniffer) {
-        sniffer?.events?.collect { c ->
-            if (captured.none { it.url == c.url && it.kind == c.kind }) {
-                captured.add(0, c)
-                if (captured.size > 2000) captured.removeAt(captured.lastIndex)
-            }
-        }
-    }
-
-    LaunchedEffect(sniffer) {
-        sniffer?.profiles?.collect { p ->
-            val i = profiles.indexOfFirst { it.url == p.url }
-            if (i >= 0) {
-                val old = profiles[i]
-                // conserva el perfil más completo (el lector puede cargar con scroll)
-                if (p.readerImages + p.chapterLinks >= old.readerImages + old.chapterLinks) profiles[i] = p
-            } else profiles += p
-        }
-    }
+    val captured = ss.captured
+    val input = ss.input
+    val loadedUrl = ss.loadedUrl
+    val siteHost = ss.siteHost
 
     fun go() {
-        var url = input.trim()
+        var url = ss.input.trim()
         if (!url.startsWith("http")) url = "https://$url"
-        captured.clear()
-        profiles.clear()
-        siteHost = Domains.host(url)
-        sniffer?.siteHost = siteHost
-        sniffer?.allowedSites?.clear()
-        loadedUrl = url
-        webView?.clearHistory()
-        webView?.loadUrl(url)
+        val newHost = Domains.host(url)
+        // mismo sitio: se conserva lo ya mapeado; sitio nuevo: se empieza de cero
+        if (Domains.site(newHost) != Domains.site(ss.siteHost)) {
+            ss.reset()
+            ss.sniffer?.allowedSites?.clear()
+        }
+        ss.siteHost = newHost
+        ss.sniffer?.siteHost = newHost
+        ss.loadedUrl = url
+        ss.webView?.loadUrl(url)
     }
 
     // Atrás: navega dentro del sitio saltando redirecciones; nunca saca de la app sin querer
     BackHandler(enabled = loadedUrl != null) {
-        val s = sniffer
+        val s = ss.sniffer
         if (s == null || !s.goBackSafely()) {
-            webView?.loadUrl("about:blank")
-            loadedUrl = null
-            sniffer?.siteHost = ""
+            ss.webView?.loadUrl("about:blank")
+            ss.loadedUrl = null
+            ss.sniffer?.siteHost = ""
         }
     }
 
@@ -120,7 +99,7 @@ fun TransformerScreen() {
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                value = input, onValueChange = { input = it }, singleLine = true,
+                value = input, onValueChange = { ss.input = it }, singleLine = true,
                 placeholder = { Text("URL del sitio") }, shape = RoundedCornerShape(12.dp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { go() }),
@@ -141,10 +120,10 @@ fun TransformerScreen() {
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onErrorContainer,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (b.startsWith("http")) TextButton(onClick = {
-                    sniffer?.allowedSites?.add(Domains.site(b))
+                    ss.sniffer?.allowedSites?.add(Domains.site(b))
                     Domains.learned.remove(Domains.site(b))
                     blocked = null
-                    webView?.loadUrl(b)
+                    ss.webView?.loadUrl(b)
                 }) { Text("Permitir", fontSize = 12.sp) }
                 TextButton(onClick = { blocked = null }) { Text("OK", fontSize = 12.sp) }
             }
@@ -158,18 +137,10 @@ fun TransformerScreen() {
         ) {
             AndroidView(
                 factory = { ctx ->
-                    WebView(ctx).also { wv ->
+                    ss.webViewFor(ctx) { url -> blocked = url }.also { wv ->
                         wv.layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                         wv.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                        val s = NetworkSniffer(wv)
-                        s.attach()
-                        s.onPageStarted = { url -> if (url.startsWith("http")) input = url }
-                        s.onBlockedNavigation = { url ->
-                            wv.post { blocked = url; blockedCount++ }
-                        }
-                        webView = wv
-                        sniffer = s
                     }
                 },
                 modifier = Modifier.matchParentSize().clipToBounds()
@@ -194,7 +165,7 @@ fun TransformerScreen() {
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             FilterChip(selected = onlySite, onClick = { onlySite = !onlySite }, label = { Text("Solo el sitio") })
-            FilterChip(selected = filter == null, onClick = { filter = null }, label = { Text("Todo ${captured.size}") })
+            FilterChip(selected = filter == null, onClick = { filter = null }, label = { Text("Todo ${captured.size}/${TransformerSession.MAX_GROUPS} · ${ss.total} pet.") })
             Kind.entries.forEach { k ->
                 val n = captured.count { it.kind == k }
                 if (n > 0) FilterChip(selected = filter == k, onClick = { filter = k },
@@ -208,7 +179,7 @@ fun TransformerScreen() {
                     Modifier.fillMaxWidth().padding(vertical = 3.dp)
                         .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)).padding(8.dp)
                 ) {
-                    Text("${c.kind.name} · ${c.method} · ${c.source}${if (c.mainFrame) "" else " · iframe"}",
+                    Text("${c.kind.name} · ${c.method} · ${c.source}${if (c.mainFrame) "" else " · iframe"}${if (c.count > 1) " · ×${c.count}" else ""}",
                         fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
                     Text(c.url, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -217,7 +188,7 @@ fun TransformerScreen() {
         }
 
         Button(
-            onClick = { report = SiteAnalyzer.analyze(siteHost, captured.toList(), profiles.toList()) },
+            onClick = { report = SiteAnalyzer.analyze(siteHost, captured.toList(), ss.profiles.toList()) },
             enabled = captured.isNotEmpty(), shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
         ) { Text("Analizar sitio") }
@@ -260,7 +231,7 @@ fun TransformerScreen() {
                     item { Text("Video: ${r.videoSources.size} · Servidores/iframes: ${r.iframes.size}", fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(top = 6.dp)) }
                     items(r.videoSources + r.iframes) { Text(it, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-                    item { Text("Bloqueados: ${sniffer?.blockedAds ?: 0} anuncios · $blockedCount redirecciones",
+                    item { Text("Bloqueados: ${ss.sniffer?.blockedAds ?: 0} anuncios · ${ss.blockedCount} redirecciones",
                         fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
                     if (r.missing.isNotEmpty()) {
                         item { Text("Faltas", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp)) }

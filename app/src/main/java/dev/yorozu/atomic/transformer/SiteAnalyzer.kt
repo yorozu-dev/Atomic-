@@ -55,6 +55,20 @@ object SiteAnalyzer {
         Action.LIBRARY_SYNC to Regex("""bookmark|favorit|library|biblioteca|follow|history""", RegexOption.IGNORE_CASE)
     )
 
+    /** Endpoints que registran visitas o métricas: no devuelven contenido y no sirven al plugin. */
+    private val trackingApi = Regex(
+        """/views?(/|\?|$)|/view-?count|/hits?(/|\?|$)|/counter|/stats?(/|\?|$)|/track|/log(/|\?|$)|/ping|/heartbeat|admin-ajax\.php.*action=.*(view|count|visit)""",
+        RegexOption.IGNORE_CASE)
+
+    private val numberedImage = Regex("""^(.*/)([^/]*?)(\d+)\.(jpe?g|png|webp|avif|gif)$""", RegexOption.IGNORE_CASE)
+
+    /** Clave de grupo para imágenes: misma carpeta + nombre numerado = misma serie (páginas de un capítulo). */
+    fun imageGroup(url: String): String {
+        val u = url.substringBefore('?')
+        val m = numberedImage.find(u) ?: return u
+        return m.groupValues[1] + m.groupValues[2] + "{n}." + m.groupValues[4]
+    }
+
     fun detectAction(url: String): Action? = actionRules.firstOrNull { it.second.containsMatchIn(url) }?.first
 
     /** Normaliza la URL para usarla como plantilla. */
@@ -75,33 +89,58 @@ object SiteAnalyzer {
 
         // APIs: solo del sitio (incluye subdominios como api.sitio.com), sin estáticos
         val endpoints = firstParty
-            .filter { it.kind == Kind.API_JSON && !staticExt.containsMatchIn(it.url) }
+            .filter { it.kind == Kind.API_JSON && !staticExt.containsMatchIn(it.url) && !trackingApi.containsMatchIn(it.url) }
             .sortedByDescending { it.bodyPreview != null }
             .distinctBy { it.method + template(it.url) }
-            .map { DetectedEndpoint(setOfNotNull(detectAction(it.url)), it.method, template(it.url), it.url,
-                it.contentType?.contains("json") == true || it.bodyPreview != null, it.bodyPreview) }
-            .take(40)
+            .map {
+                // un POST no se puede repetir como lectura: se lista pero sin acción de contenido
+                val a = detectAction(it.url)?.takeIf { a -> it.method.equals("GET", true) || a == Action.LOGIN || a == Action.LIBRARY_SYNC }
+                DetectedEndpoint(setOfNotNull(a), it.method, template(it.url), it.url,
+                    it.contentType?.contains("json") == true || it.bodyPreview != null, it.bodyPreview)
+            }
+            .take(60)
 
         // Páginas HTML: se clasifican por su CONTENIDO (perfil del DOM), no solo por la URL
+        val docUrls0 = (firstParty.filter { it.kind == Kind.DOCUMENT && !staticExt.containsMatchIn(it.url) }.map { it.url } +
+            profiles.filter { Domains.sameSite(it.url, host) }.map { it.url }).distinct()
+        val tpl = pageTemplates(docUrls0)
+        // por plantilla se guarda el perfil más rico (todas las fichas de manga cuentan como una sola)
         val siteProfiles = profiles.filter { Domains.sameSite(it.url, host) }
-            .groupBy { template(it.url) }
+            .groupBy { tpl[it.url] ?: template(it.url) }
             .mapValues { (_, list) -> list.maxBy { it.readerImages + it.chapterLinks + it.textLength / 1000 } }
-        val docUrls = firstParty.filter { it.kind == Kind.DOCUMENT }.map { it.url } + siteProfiles.values.map { it.url }
-        val pages = docUrls
-            .distinctBy { template(it) }
-            .map { url -> classifyPage(url, siteProfiles[template(url)]) }
-            .take(20)
-        val readerProfiles = siteProfiles.values.filter { it.readerImages >= 3 }
+        val pages0 = docUrls0
+            .groupBy { tpl[it] ?: template(it) }
+            .map { (t, urls) ->
+                val prof = siteProfiles[t]
+                classifyPage(prof?.url ?: urls.first(), prof).copy(template = t)
+            }
+        val imagePattern = detectImagePattern(clean, docUrls0)
+        val pages1 = if (imagePattern != null && "{slug}" in imagePattern.template) {
+            // las páginas salen del slug del título: la ficha ES el capítulo (uno por título)
+            val hasChapterList = pages0.any { Action.CHAPTERS in it.actions && it.selectors["chapters"] != "@self" }
+            pages0.map { e ->
+                val listing = e.actions.any { it == Action.SEARCH || it == Action.POPULAR || it == Action.LATEST }
+                if ("{slug}" !in e.template || listing) e
+                else e.copy(
+                    actions = linkedSetOf(Action.DETAILS) + (if (hasChapterList) e.actions - Action.PAGES else setOf(Action.CHAPTERS)),
+                    selectors = e.selectors.filterKeys { !it.startsWith("pages") } + mapOf("title" to "h1", "cover" to "meta[property=og:image]@content") +
+                        (if (hasChapterList) emptyMap() else mapOf("chapters" to "@self")),
+                    note = if (hasChapterList) e.note else "Ficha: cada título es un capítulo; sus páginas se generan con el patrón"
+                )
+            }
+        } else pages0
+        val pages = (listOfNotNull(imagePattern) + pages1).take(40)
+        val readerProfiles = siteProfiles.values.filter { isReader(it) }
         val avgTall = readerProfiles.map { it.tallRatio }.average().takeIf { !it.isNaN() } ?: 0.0
 
         // Video e iframes sí pueden ser de servidores externos (no anuncios)
         val videos = clean.filter { it.kind == Kind.VIDEO_STREAM || it.kind == Kind.VIDEO_FILE }.map { it.url }.distinct()
         val iframes = clean.filter { it.kind == Kind.IFRAME && !Domains.sameSite(it.url, host) }.map { it.url }.distinct()
-        val images = firstParty.count { it.kind == Kind.IMAGE } +
-            clean.count { it.kind == Kind.IMAGE && !Domains.sameSite(it.url, host) && "cdn" in it.url }
+        val images = firstParty.filter { it.kind == Kind.IMAGE }.sumOf { it.count } +
+            clean.filter { it.kind == Kind.IMAGE && !Domains.sameSite(it.url, host) && "cdn" in it.url }.sumOf { it.count }
         // un iframe suelto (anuncio, comentarios) no convierte un sitio en anime: debe verse un reproductor
         val hasVideo = videos.isNotEmpty() ||
-            siteProfiles.values.any { (it.videos > 0 || it.iframes > 0) && it.readerImages < 3 && it.cardLinks < 8 }
+            siteProfiles.values.any { (it.videos > 0 || it.iframes > 0) && !isReader(it) && it.cardLinks < 8 }
         val urls = firstParty.joinToString(" ") { it.url.lowercase() } + " " + host.lowercase()
 
         val type = when {
@@ -109,7 +148,7 @@ object SiteAnalyzer {
             hasVideo -> SiteType.ANIME
             manhwaWords.any { it in urls } -> SiteType.MANHWA
             readerProfiles.isNotEmpty() && avgTall > 2.5 -> SiteType.MANHWA
-            readerProfiles.isNotEmpty() -> SiteType.MANGA
+            readerProfiles.isNotEmpty() || imagePattern != null -> SiteType.MANGA
             siteProfiles.values.any { it.textLength >= 3000 } -> SiteType.NOVEL
             novelWords.any { it in urls } -> SiteType.NOVEL
             images >= 15 -> SiteType.MANGA
@@ -147,6 +186,75 @@ object SiteAnalyzer {
             videos.take(20), iframes.take(20), missing, inlineReader)
     }
 
+    /** Un lector real: 3+ imágenes grandes numeradas en orden o servidas desde una misma carpeta. */
+    fun isReader(p: PageProfile): Boolean =
+        p.readerImages >= 3 && (p.sequential || p.sameDir >= 0.7) && !(p.cardLinks >= 8 && !p.sequential)
+
+    /**
+     * Agrupa URLs con la misma forma: /manga/slug-a/ y /manga/slug-b/ -> /manga/{slug}/.
+     * Así las fichas o capítulos visitados se suman en una sola entrada en vez de desplazar a las demás.
+     */
+    fun pageTemplates(urls: List<String>): Map<String, String> {
+        data class Shape(val origin: String, val segs: List<String>, val query: String)
+        val shapes = urls.associateWith { u ->
+            val t = template(u)
+            val uri = android.net.Uri.parse(t)
+            Shape("${uri.scheme}://${uri.host}", uri.pathSegments.filter { it.isNotBlank() }, uri.encodedQuery.orEmpty())
+        }
+        val out = HashMap<String, String>()
+        shapes.entries.groupBy { (_, sh) ->
+            // misma cantidad de segmentos, mismo primer segmento (salvo raíz /slug/) y mismos parámetros
+            val q = sh.query.split('&').map { it.substringBefore('=') }.sorted().joinToString("&")
+            "${sh.origin}|${sh.segs.size}|${if (sh.segs.size >= 2) sh.segs.first() else ""}|$q"
+        }.forEach { (_, group) ->
+            val segLists = group.map { it.value.segs }
+            val n = segLists.first().size
+            val distinct = group.map { it.key }.distinct().size
+            val merged = (0 until n).map { i ->
+                val values = segLists.map { it[i] }.distinct()
+                if (values.size > 1 && distinct >= 2 && !(i == 0 && n >= 2)) "{slug}" else values.first()
+            }
+            group.forEach { (url, sh) ->
+                val path = if (merged.isEmpty()) "/" else merged.joinToString("/", "/", if (url.substringBefore('?').endsWith("/")) "/" else "")
+                out[url] = sh.origin + path + (if (sh.query.isNotEmpty()) "?" + sh.query else "")
+            }
+        }
+        return out
+    }
+
+    /**
+     * Páginas servidas por patrón: .../mangas/{slug}/01.jpg, 02.jpg... Si la carpeta coincide con el
+     * slug de una ficha visitada, el plugin genera las URLs de las páginas sin leer el HTML.
+     */
+    fun detectImagePattern(items: List<Captured>, pageUrls: List<String>): DetectedEndpoint? {
+        val slugs = pageUrls.flatMap { android.net.Uri.parse(it).pathSegments.filter { s -> s.length > 3 } }.toSet()
+        data class Cand(val dir: String, val prefix: String, val ext: String, val nums: List<String>, val sample: String)
+        val cands = items.filter { it.kind == Kind.IMAGE }
+            .flatMap { c -> (c.samples.ifEmpty { listOf(c.url) }) }
+            .mapNotNull { u -> numberedImage.find(u.substringBefore('?'))?.let { m -> m to u } }
+            .groupBy { (m, _) -> m.groupValues[1] + "|" + m.groupValues[2] + "|" + m.groupValues[4] }
+            .mapNotNull { (_, list) ->
+                val m = list.first().first
+                val nums = list.map { it.first.groupValues[3] }.distinct()
+                if (nums.size < 3) null else Cand(m.groupValues[1], m.groupValues[2], m.groupValues[4], nums, list.first().second)
+            }
+        if (cands.isEmpty()) return null
+        fun dirSlug(c: Cand) = c.dir.trimEnd('/').substringAfterLast('/')
+        val best = cands.filter { dirSlug(it) in slugs }.maxByOrNull { it.nums.size }
+            ?: cands.maxBy { it.nums.size }.takeIf { it.nums.size >= 5 } ?: return null
+        val slug = dirSlug(best)
+        val bySlug = slug in slugs
+        val dirTpl = if (bySlug) best.dir.trimEnd('/').substringBeforeLast('/') + "/{slug}/" else best.dir
+        val widths = best.nums.map { it.length }.distinct()
+        val pad = if (widths.size == 1 && best.nums.any { it.startsWith("0") }) widths.first() else 0
+        val start = best.nums.minOf { it.toInt() }.coerceAtMost(1)
+        val pattern = dirTpl + best.prefix + "{n}." + best.ext
+        return DetectedEndpoint(setOf(Action.PAGES), "GET", pattern, best.sample, false, null,
+            mapOf("pages.pattern" to pattern, "pages.pad" to pad.toString(), "pages.start" to start.toString()),
+            if (bySlug) "Páginas por patrón: la carpeta es el slug del título + número (${best.nums.size} vistas)"
+            else "Páginas por patrón fijo (no coincide con un título visitado)")
+    }
+
     /** Roles de una página según lo que contiene. Una página puede ser info + lector a la vez. */
     fun classifyPage(url: String, p: PageProfile?): DetectedEndpoint {
         val actions = linkedSetOf<Action>()
@@ -160,8 +268,9 @@ object SiteAnalyzer {
         // Sus tarjetas traen textos "Chapter N" e iframes de anuncios que NO son de esta página.
         val path = android.net.Uri.parse(url).path.orEmpty().trim('/')
         val isSearch = byUrl == Action.SEARCH
-        val isListing = isSearch || byUrl == Action.POPULAR || byUrl == Action.LATEST ||
-            (p.cardLinks >= 8 && p.readerImages < 3 && p.textLength < 3000 && p.videos == 0)
+        val isListing = isSearch || path.isEmpty() || byUrl == Action.POPULAR || byUrl == Action.LATEST ||
+            Regex("""^(page/\d+|category/.*|tag/.*|genre/.*|genero/.*)$""").matches(path) ||
+            (p.cardLinks >= 8 && !isReader(p) && p.textLength < 3000 && p.videos == 0)
         if (isListing) {
             when {
                 byUrl != null && byUrl != Action.DETAILS -> actions += byUrl
@@ -173,7 +282,7 @@ object SiteAnalyzer {
                 "Listado: ${p.cardLinks} títulos")
         }
 
-        val hasReader = p.readerImages >= 3
+        val hasReader = isReader(p)
         val hasChapters = p.chapterLinks >= 2
         val hasText = p.textLength >= 3000
         val hasVideo = p.videos > 0 || p.iframes > 0

@@ -40,4 +40,16 @@ object Http {
                 r.body?.string().orEmpty()
             }
         }
+
+    /** true si la URL responde 2xx (HEAD, y GET por rangos si el servidor no admite HEAD). */
+    suspend fun exists(url: String, referer: String? = null): Boolean = withContext(Dispatchers.IO) {
+        fun call(head: Boolean): Int = runCatching {
+            val b = Request.Builder().url(url)
+            if (head) b.head() else b.header("Range", "bytes=0-0")
+            headersFor(url, referer).forEach { (k, v) -> b.header(k, v) }
+            client.newCall(b.build()).execute().use { it.code }
+        }.getOrDefault(0)
+        val c = call(true)
+        if (c in 200..299) true else if (c == 405 || c == 0) call(false) in 200..299 else false
+    }
 }
