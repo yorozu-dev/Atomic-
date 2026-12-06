@@ -1,6 +1,9 @@
 package dev.yorozu.atomic.transformer
 
 import android.net.Uri
+import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
 import android.webkit.WebView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +36,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,8 +75,14 @@ fun TransformerScreen() {
         webView?.loadUrl(url)
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Text("Transformador", fontSize = 32.sp, fontWeight = FontWeight.Bold,
+    BackHandler(enabled = webView?.canGoBack() == true) { webView?.goBack() }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = 16.dp)
+    ) {
+        Text("Transformador", color = MaterialTheme.colorScheme.onBackground, fontSize = 32.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(top = 12.dp, bottom = 8.dp))
 
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -89,18 +100,39 @@ fun TransformerScreen() {
 
         Spacer(Modifier.height(8.dp))
 
-        AndroidView(
-            factory = { ctx ->
-                WebView(ctx).also { wv ->
-                    val s = NetworkSniffer(wv)
-                    s.attach()
-                    webView = wv
-                    sniffer = s
-                }
-            },
-            modifier = Modifier.fillMaxWidth().weight(1f)
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.dp))
-        )
+        // El WebView necesita LayoutParams MATCH_PARENT y clip: sin eso se dibuja
+        // fuera de sus límites y tapa el resto de la pantalla.
+        Box(
+            Modifier.fillMaxWidth().weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surface)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).also { wv ->
+                        wv.layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        wv.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        val s = NetworkSniffer(wv)
+                        s.attach()
+                        s.onPageStarted = { url -> input = url }
+                        webView = wv
+                        sniffer = s
+                    }
+                },
+                modifier = Modifier.matchParentSize().clipToBounds()
+            )
+            if (loadedUrl == null) {
+                Text(
+                    "Escribe la URL de un sitio y toca Abrir.\nNavega normal: busca, abre un título y un capítulo o episodio.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    modifier = Modifier.align(androidx.compose.ui.Alignment.Center).padding(24.dp)
+                )
+            }
+        }
 
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
